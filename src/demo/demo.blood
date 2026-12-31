@@ -29,14 +29,33 @@ fn peso(nombre: str, megas: u64, archivos: u64) -> trasvase.arbol.Peso {
 /// El árbol inventado. Lo que no está aquí es una carpeta con cuatro cosas dentro.
 fn dentro(ruta: str) -> Vec<trasvase.arbol.Peso> {
     match ruta {
-        "C:\\" => [peso("Usuarios", 128_400, 214_880), peso("Windows", 34_100, 182_340), peso("Archivos de programa", 28_700, 61_205), peso("Juegos", 19_046, 8_412), peso("pagefile.sys", 9_830, 0), peso("ProgramData", 4_915, 12_077), peso("Drivers", 640, 318)]
+        "C:\\" => [peso("Usuarios", 128_400, 214_880), peso("Windows", 34_100, 182_340), peso("Program Files", 28_700, 61_205), peso("Juegos", 19_046, 8_412), peso("pagefile.sys", 9_830, 0), peso("ProgramData", 4_915, 12_077), peso("Drivers", 640, 318)]
         "C:\\Usuarios" => [peso("Lucía", 126_900, 211_730), peso("Pública", 1_500, 3_150)]
         "C:\\Usuarios\\Lucía" => [peso("Vídeos", 49_356, 214), peso("Fotos del verano", 32_460, 12_400), peso("AppData", 23_140, 171_902), peso("Documentos", 14_800, 21_366), peso("Descargas", 7_144, 5_848)]
         "C:\\Juegos" => [peso("Isla Norte", 11_980, 5_204), peso("Rally del Sur", 7_066, 3_208)]
         "D:\\" => [peso("Proyectos", 198_600, 402_118), peso("Música", 91_300, 14_006), peso("Copias antiguas", 58_100, 32_771), peso("Tipografías", 2_140, 6_630)]
         "X:\\" => [peso("Cine", 188_400, 412), peso("Trasvase", 62_700, 24_190), peso("Trabajos 2024", 46_900, 38_055)]
-        _ => [peso("2026", 6_240, 2_210), peso("2025", 4_180, 1_604), peso("Varios", 910, 388), peso("notas.txt", 1, 0)]
+        _ => repartir(ruta)
     }
+}
+
+/// Reparte en cuatro lo que la carpeta de arriba dice que pesa ésta, para que las cifras cuadren al entrar.
+fn repartir(ruta: str) -> Vec<trasvase.arbol.Peso> {
+    let megas: u64 = 11_300
+    let n: u64 = 4_200
+    if trasvase.win.padre(ruta) is .Some(p) {
+        for x in dentro(p) {
+            if x.nombre == trasvase.win.nombre(ruta) && x.archivos > 4 {
+                megas = x.bytes / 1_048_576
+                n = x.archivos
+            }
+        }
+    }
+    let a = megas * 52 / 100
+    let b = megas * 31 / 100
+    let na = n * 52 / 100
+    let nb = n * 31 / 100
+    [peso("2026", a, na), peso("2025", b, nb), peso("Varios", megas - a - b, n - na - nb)]
 }
 
 fn arbol(de: str) -> trasvase.ventana.Guardado { trasvase.ventana.Guardado { ruta: de.clone(), pesos: dentro(de) } }

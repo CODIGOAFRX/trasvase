@@ -7,6 +7,76 @@ fn discos() needs { trasvase.win.Sys, std.sys.Stdio } {
     }
 }
 
+fn fisicos() needs { trasvase.win.Sys, trasvase.fisico.Vol, std.sys.Stdio } {
+    for d in trasvase.fisico.listar() {
+        std.sys.Stdio.eprintln("${d.numero}: ${d.modelo}, bus ${d.bus}, ${d.total} bytes, sector ${d.sector}, gpt ${d.gpt}; destino: ${d.intocable() ?? "sí"}; origen: ${d.incopiable() ?? "sí"}")
+        for p in d.partes { std.sys.Stdio.eprintln("   ${p.desde} ${p.largo} ${p.letra} [${p.sistema}] ${p.etiqueta} usado ${p.usado}, ${if p.volumen.is_empty() { "sin volumen" } else { "con volumen" }}") }
+    }
+}
+
+/// Copia discos VIRTUALES por el mismo camino que la ventana. Nunca toca uno de verdad: es para las pruebas.
+fn disco(que: trasvase.encargo.Que, programa: str, de: str, a: str, estirar: bool, corta: u64) -> u8 needs { trasvase.win.Sys, trasvase.fisico.Vol, trasvase.encargo.Hoja, std.sys.Stdio, std.sys.Clock } {
+    let nd = (try std.num.parse_u64(de)).ok() ?? 999
+    let na = (try std.num.parse_u64(a)).ok() ?? 999
+    let p = trasvase.encargo.Pedido { que, de: 0, huella_de: "", a: 0, huella_a: "", ruta: "", estirar, solo_virtuales: true }
+    if que is .Recuperar { p.ruta = de.clone() } else if trasvase.fisico.uno(nd.to_u32()) is .Some(d) {
+        p.de = d.numero
+        p.huella_de = d.huella()
+    }
+    if que is .Guardar { p.ruta = a.clone() } else if trasvase.fisico.uno(na.to_u32()) is .Some(d) {
+        p.a = d.numero
+        p.huella_a = d.huella()
+    }
+    let m = trasvase.copia.Mando.nuevo()
+    let r = std.time.Timer.start()
+    let e = trasvase.encargo.hacer(p, programa, std.sys.Clock.now(), m, { (e: trasvase.encargo.Estado) -> () =>
+        // Para probar un corte a medias: cancela al pasar de ese tanto por ciento copiado.
+        if corta > 0 && e.total > 0 && e.copiado * 100 / e.total >= corta { m.cancelar() }
+    })
+    let iguales: u64 = 0
+    for c in e.celdas { if c == trasvase.copia.IDENTICO { iguales += 1 } }
+    let fin = match e.fase { .Terminado => "terminado", .Cancelado => "cancelado", _ => "fallo" }
+    std.sys.Stdio.eprintln("${fin}; ${e.copiado} copiados, ${e.comprobado} comprobados de ${e.total}, ${iguales} celdas, ${r.elapsed_ms()} ms; ${e.mensaje}")
+    if e.fase is .Terminado { 0 } else { 1 }
+}
+
+/// Pregunta por la última versión publicada y la baja a una carpeta, sin instalarla.
+fn version(carpeta: str) -> u8 needs { trasvase.win.Sys, trasvase.version.Red, std.sys.Stdio } {
+    try {
+        let p = trasvase.version.buscar()?
+        std.sys.Stdio.eprintln("publicada ${p.numero}, aquí ${trasvase.version.ACTUAL}, nueva ${trasvase.version.posterior(p.numero, trasvase.version.ACTUAL)}")
+        std.sys.Stdio.eprintln(trasvase.version.bajar(p, carpeta, { (_n: u64) -> bool => true })?)
+        0
+    } catch {
+        trasvase.version.No { motivo } => {
+            std.sys.Stdio.eprintln(motivo)
+            1
+        }
+    }
+}
+
+/// Cambia un identificador en un archivo de registro suelto, para compararlo con lo que entiende Windows.
+fn registro(archivo: str, de: str, a: str) -> u8 needs { trasvase.win.Sys, std.sys.Stdio } {
+    let x: [u8; 16] = [0; 16]
+    let y: [u8; 16] = [0; 16]
+    let cifras = "0123456789abcdef"
+    for i in 0..32u64 {
+        let p = (cifras.find(de[i..i + 1]) ?? 0).to_u8()
+        let q = (cifras.find(a[i..i + 1]) ?? 0).to_u8()
+        x[i / 2] = x[i / 2] * 16 + p
+        y[i / 2] = y[i / 2] * 16 + q
+    }
+    try {
+        std.sys.Stdio.eprintln("${trasvase.arranque.en_registro(archivo, [trasvase.arranque.Cambio { de: x, a: y }])?} cambios")
+        0
+    } catch {
+        trasvase.win.Fallo { codigo, .. } => {
+            std.sys.Stdio.eprintln("error ${codigo}")
+            1
+        }
+    }
+}
+
 fn copiar(a: Vec<str>, solo_mirar: bool, a_fondo: bool, reemplazar: bool = false) -> u8 needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
     let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
     let m = trasvase.copia.Mando.nuevo()
@@ -72,11 +142,19 @@ fn mudanza(orden: str, de: str, a: str) -> u8 needs { trasvase.win.Sys, trasvase
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.copia.Avance } {
+    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.copia.Avance, trasvase.fisico.Vol, trasvase.encargo.Hoja, trasvase.version.Red } {
         let a = std.os.args()
         let orden = if a.len() > 0 { a[0].clone() } else { "discos" }
         match orden {
             "discos" => discos()
+            "fisicos" => fisicos()
+            "clonar" if a.len() == 4 => return disco(.Clonar, a[1], a[2], a[3], false, 0)
+            "clonar-estirando" if a.len() == 4 => return disco(.Clonar, a[1], a[2], a[3], true, 0)
+            "clonar-cortando" if a.len() == 4 => return disco(.Clonar, a[1], a[2], a[3], false, 30)
+            "guardar" if a.len() == 4 => return disco(.Guardar, a[1], a[2], a[3], false, 0)
+            "recuperar" if a.len() == 4 => return disco(.Recuperar, a[1], a[2], a[3], true, 0)
+            "version" if a.len() == 2 => return version(a[1])
+            "registro" if a.len() == 4 && a[2].len() == 32 && a[3].len() == 32 => return registro(a[1], a[2], a[3])
             "pesar" if a.len() == 2 => pesar(a[1])
             "copiar" if a.len() >= 3 => return copiar(a, false, true)
             "sincomprobar" if a.len() >= 3 => return copiar(a, false, false)

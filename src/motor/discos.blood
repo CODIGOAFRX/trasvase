@@ -131,7 +131,7 @@ priv fn nvme(h: u64, mut s: Salud) needs { trasvase.win.Sys } {
     s.aviso = sal[b] != 0
 }
 
-priv fn cadena(b: [u8], desde: u32) -> str {
+pub fn cadena(b: [u8], desde: u32) -> str {
     let i = desde.to_u64()
     if i == 0 || i >= b.len() { return "" }
     let j = i
@@ -139,7 +139,7 @@ priv fn cadena(b: [u8], desde: u32) -> str {
     std.text.from_utf8_slice(b[i..j]) catch { std.Malformed { .. } => "" }
 }
 
-priv fn limpiar(marca: str, modelo: str) -> str {
+pub fn limpiar(marca: str, modelo: str) -> str {
     let m = marca.trim()
     let n = modelo.trim()
     let s = if m.is_empty() || n.starts_with(m) { n } else { "${m} ${n}" }

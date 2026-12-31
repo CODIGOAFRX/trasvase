@@ -1,8 +1,8 @@
 /// Lo que la ventana sabe en cada momento y lo que se le puede pedir.
 namespace trasvase.ventana
 
-@derive(Copy, Eq) pub enum Pagina { Discos, Espacio, Comparar, Trasvases, Mudanzas }
-@derive(Copy, Eq) pub enum Campo { De, A, MuDe, MuA }
+@derive(Copy, Eq) pub enum Pagina { Discos, Espacio, Comparar, Trasvases, Mudanzas, Clonar, Version }
+@derive(Copy, Eq) pub enum Campo { De, A, MuDe, MuA, Img, ImgCarpeta }
 
 @derive(Eq)
 pub enum Msg {
@@ -36,6 +36,18 @@ pub enum Msg {
     Devolver { m: trasvase.mudanza.Mudanza }
     Seguir { m: trasvase.mudanza.Mudanza }
     Olvidar { m: trasvase.mudanza.Mudanza }
+    ClonQue { que: trasvase.encargo.Que }
+    ClonDe { huella: str }
+    ClonA { huella: str }
+    ClonEstirar { si: bool }
+    /// Enseña lo que se va a borrar. Hasta `ClonHacer` no empieza nada.
+    ClonPedir
+    ClonHacer
+    ClonOtra
+    BuscarVersion
+    /// Baja la versión nueva y, si no hay nada en marcha, la instala.
+    Actualizar
+    LuegoVersion
     Pausar
     Cancelar
     CerrarAviso
@@ -105,6 +117,24 @@ pub struct App {
     sel_ruta: str = ""
     sel_carpetas: Vec<str> = []
     sel_fallo: str = ""
+    /// Imágenes de disco que hay en la carpeta, cuando se busca una.
+    sel_archivos: Vec<str> = []
+    fisicos: Vec<trasvase.fisico.Disco> = []
+    clon_que: trasvase.encargo.Que = .Clonar
+    clon_de: str = ""
+    clon_a: str = ""
+    clon_img: str = ""
+    clon_carpeta: str = ""
+    clon_estirar: bool = true
+    clon_seguro: bool = false
+    disco: FotoDisco = FotoDisco {}
+    version: trasvase.version.Estado = .Nada
+    /// La versión que se ha dejado para luego.
+    version_luego: str = ""
+    /// Se ha pedido actualizar: en cuanto esté bajada se instala.
+    instalar: bool = false
+    /// «2026-12-31», para el nombre de las imágenes.
+    hoy: str = ""
     moviendo: Option<trasvase.taller.Orden> = .None
     aviso: str = ""
     aviso_bien: bool = true

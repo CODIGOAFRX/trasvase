@@ -11,6 +11,18 @@ pub struct Demo {
     midiendo: u64
     /// El navegador no presta reloj: se cuenta el tiempo que habría tardado de verdad, a unos 480 MB/s.
     reloj: u64
+    /// Tanto por ciento, en décimas, del clonado imitado. 0 es que no hay.
+    clon: u64
+}
+
+fn particion(desde: u64, largo: u64, clase: trasvase.fisico.Clase, letra: str, etiqueta: str, sistema: str, usado: u64) -> trasvase.fisico.Parte {
+    let nada: [u8; 16] = [0; 16]
+    trasvase.fisico.Parte { desde: mb(desde), largo: mb(largo), tipo: nada, id: nada, cola: [], clase, volumen: "", letra: letra.clone(), etiqueta: etiqueta.clone(), sistema: sistema.clone(), usado: mb(usado) }
+}
+
+fn fisico(numero: u32, modelo: str, bus: u32, total: u64, de_sistema: bool, move partes: Vec<trasvase.fisico.Parte>) -> trasvase.fisico.Disco {
+    let nada: [u8; 16] = [0; 16]
+    trasvase.fisico.Disco { numero, modelo: modelo.clone(), serie: "", bus, total: gb(total), sector: 512, legible: true, gpt: true, id: nada, partes, de_sistema }
 }
 
 fn volumen(letra: str, nombre: str, modelo: str, bus: trasvase.discos.Bus, total: u64, libre: u64, s: trasvase.discos.Salud, giratorio: bool) -> trasvase.discos.Volumen {
@@ -76,9 +88,19 @@ pub fn Demo.nueva() -> Demo {
         mudanza("C:\\Usuarios\\Lucía\\Música", "X:\\Trasvase\\Música", 41_300, 9_120, .Enlazada)
         mudanza("C:\\Juegos\\Costa Brava", "X:\\Trasvase\\Costa Brava", 21_400, 15_070, .Liberada)
     ]
+    a.hoy = "2026-12-31"
+    a.version = .AlDia
+    a.clon_carpeta = "X:\\Imágenes"
+    a.clon_img = "X:\\Imágenes\\Portátil 2026-11-30.vhdx"
+    a.fisicos = [
+        fisico(0, "SSD de ejemplo", 17, 239, true, [particion(1, 100, .Efi, "", "", "FAT32", 40), particion(101, 243_712, .Datos, "C", "", "NTFS", 234_290)])
+        fisico(1, "SSD de ejemplo", 11, 466, false, [particion(1, 476_160, .Datos, "D", "Datos", "NTFS", 368_640)])
+        fisico(2, "NVMe por USB", 7, 932, false, [particion(1, 953_000, .Datos, "E", "Copias viejas", "NTFS", 61_400)])
+    ]
+    a.clon_de = a.fisicos[0].huella()
     a.de = "C:\\Usuarios\\Lucía\\Fotos del verano"
     a.a = "X:\\Fotos del verano"
-    Demo { app: a, marcha: trasvase.copia.Marcha {}, paso: 0, tictac: false, midiendo: 0, reloj: 1 }
+    Demo { app: a, marcha: trasvase.copia.Marcha {}, paso: 0, tictac: false, midiendo: 0, reloj: 1, clon: 0 }
 }
 
 pub fn draw(d: Demo, mut v: ui.View<trasvase.ventana.Msg>) { trasvase.ventana.dibujar(d.app, mut v) }
@@ -119,6 +141,34 @@ fn averia(d: Demo, i: u64) -> u8 {
     if i == n / 7 || i == n / 3 || i == n / 3 + 1 || i == n * 4 / 5 { return trasvase.copia.FALTA }
     if i == n / 2 || i == n * 9 / 10 { return trasvase.copia.DISTINTO }
     trasvase.copia.IDENTICO
+}
+
+/// Imita un clonado: la primera mitad copia y la segunda relee.
+fn clonar_un_rato(mut d: Demo) {
+    if d.app.disco.pausa { return }
+    d.clon += 9
+    let total = mb(234_330)
+    let k = std.num.min<u64>(d.clon, 2000)
+    let copiadas = std.num.min<u64>(k, 1000)
+    let buenas = k - copiadas
+    let celdas: Vec<u8> = Vec.filled(1000, trasvase.copia.PENDIENTE)
+    for i in 0..1000u64 {
+        if i < buenas { celdas[i] = trasvase.copia.IDENTICO }
+        else if buenas > 0 && i < buenas + 6 { celdas[i] = trasvase.copia.COMPROBANDO }
+        else if i < copiadas { celdas[i] = trasvase.copia.COPIADO }
+        else if i < copiadas + 6 { celdas[i] = trasvase.copia.COPIANDO }
+    }
+    let fin = d.clon >= 2000
+    d.reloj += 2_300_000_000
+    let e = trasvase.encargo.Estado { fase: if fin { .Terminado } else if buenas > 0 { .Comprobando } else { .Copiando }, total, copiado: total * copiadas / 1000, comprobado: total * buenas / 1000, celdas, mensaje: "" }
+    d.app.disco.tomar(e, false, d.reloj)
+    if fin {
+        d.clon = 0
+        let p = if d.app.moviendo is .Some(.Disco { p }) { p.clone() } else { return }
+        d.app.moviendo = .None
+        let (bien, texto) = trasvase.taller.al_acabar(p, e, d.app.clon_de == d.app.fisicos[0].huella())
+        avisar(mut d, bien, texto)
+    }
 }
 
 fn avanzar(mut d: Demo) {
@@ -237,6 +287,8 @@ fn escribir(mut a: trasvase.ventana.App, c: trasvase.ventana.Campo, x: str) {
             if !a.manual && x.len() > 3 { a.mu_a = proponer(x) }
         }
         .MuA => a.mu_a = x.clone()
+        .Img => a.clon_img = x.clone()
+        .ImgCarpeta => a.clon_carpeta = x.clone()
     }
     recordar(mut a, x)
     a.impedimento = if a.manual || a.mu_de.len() < 4 { .None }
@@ -256,7 +308,7 @@ pub fn on(mut d: Demo, move msg: trasvase.ventana.Msg, move cmds: ui.Cmds<trasva
     match msg {
         .Tic => {
             d.tictac = false
-            avanzar(mut d)
+            if d.clon > 0 { clonar_un_rato(mut d) } else { avanzar(mut d) }
         }
         .Ir { p } => {
             d.app.pagina = p
@@ -358,6 +410,7 @@ pub fn on(mut d: Demo, move msg: trasvase.ventana.Msg, move cmds: ui.Cmds<trasva
         .Confirmar { origen } => d.app.confirmando = origen.clone()
         .NoConfirmar => {
             d.app.confirmando = ""
+            d.app.clon_seguro = false
             d.app.selector = .None
         }
         .Liberar { m, .. } => if !d.app.ocupado() { empezar(mut d, .Liberar { m: m.clone(), forzar: false }, m.origen, m.destino, m.archivos, m.bytes, true, false, .Mudanzas) }
@@ -368,7 +421,51 @@ pub fn on(mut d: Demo, move msg: trasvase.ventana.Msg, move cmds: ui.Cmds<trasva
             for f in d.app.filas { if f.m.origen != m.origen { v.push(f.clone()) } }
             d.app.filas = move v
         }
-        .Pausar => d.app.foto.pausa = !d.app.foto.pausa
+        .ClonQue { que } => {
+            d.app.clon_que = que
+            d.app.clon_a = ""
+            d.app.clon_seguro = false
+        }
+        .ClonDe { huella } => {
+            d.app.clon_de = huella.clone()
+            d.app.clon_a = ""
+            d.app.clon_seguro = false
+        }
+        .ClonA { huella } => {
+            d.app.clon_a = huella.clone()
+            d.app.clon_seguro = false
+        }
+        .ClonEstirar { si } => d.app.clon_estirar = si
+        .ClonPedir => if d.app.clon_impide() is .None { d.app.clon_seguro = true }
+        .ClonHacer => if d.app.clon_impide() is .None && !d.app.ocupado() {
+            let que = d.app.clon_que
+            let img = "X:\\Imágenes\\${trasvase.ventana.nombre_imagen(d.app)}"
+            let p = trasvase.encargo.Pedido { que, de: 0, huella_de: "", a: 0, huella_a: "", ruta: img.clone(), estirar: true, solo_virtuales: true }
+            let de = if que is .Recuperar { trasvase.win.nombre(d.app.clon_img) } else if d.app.fisico(d.app.clon_de) is .Some(x) { trasvase.ventana.nombre_fisico(x) } else { "" }
+            let a = if que is .Guardar { img } else if d.app.fisico(d.app.clon_a) is .Some(x) { trasvase.ventana.nombre_fisico(x) } else { "" }
+            d.app.disco = trasvase.ventana.FotoDisco { que, de, a, fase: .Copiando }
+            d.app.moviendo = .Some(.Disco { p })
+            d.app.aviso = ""
+            d.app.clon_seguro = false
+            d.app.clon_a = ""
+            d.clon = 1
+        }
+        .BuscarVersion => {
+            d.app.version = .AlDia
+            avisar(mut d, false, "Esto es una demo: en la aplicación se pregunta a GitHub.")
+        }
+        .Actualizar | .LuegoVersion => ()
+        .ClonOtra => {
+            d.app.disco = trasvase.ventana.FotoDisco {}
+            d.app.aviso = ""
+        }
+        .Pausar => if d.clon > 0 { d.app.disco.pausa = !d.app.disco.pausa } else { d.app.foto.pausa = !d.app.foto.pausa }
+        .Cancelar if d.clon > 0 => {
+            d.clon = 0
+            d.app.disco.fase = .Cancelado
+            d.app.moviendo = .None
+            avisar(mut d, false, "Cancelado. El disco de destino se ha quedado vacío; el de origen está intacto.")
+        }
         .Cancelar => {
             d.marcha.fase = .Cancelado
             d.app.foto.pausa = false

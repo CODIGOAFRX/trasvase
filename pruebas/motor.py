@@ -62,11 +62,17 @@ if "1" in PARTE:
     shutil.copy2(j(g, "c2", "f2.bin"), j(d, "c2", "f2.bin")); c, e = tv("liberar", r, d); di("borra el original y todo sigue funcionando", c == 0 and not os.path.exists(g) and foto(r) == F, e); di("no entra en los enlaces al borrar", open(j(afuera, "no_tocar.txt")).read() == "vivo")
     c, e = tv("devolver", r, d); di("también vuelve después de liberar", c == 0 and not os.path.isjunction(r) and foto(r) == F, e)
 if "2" in PARTE:
-    print("Corte a mitad"); r = arbol("cinco"); open(j(r, "gordo.bin"), "wb").write(random.randbytes(1 << 20) * 300); d = j(B, "cinco"); p = subprocess.Popen([exe, "copiar", r, d], stderr=subprocess.DEVNULL)
-    for _ in range(200):
-        time.sleep(.02)
-        if os.path.exists(j(d, "gordo.bin.trasvase-parcial")): break
-    time.sleep(.15); p.kill(); p.wait(); di("a medias nunca parece terminado", not os.path.exists(j(d, "gordo.bin")), "terminó antes del corte")
+    print("Corte a mitad"); r = arbol("cinco"); open(j(r, "gordo.bin"), "wb").write(random.randbytes(1 << 20) * 300); d = j(B, "cinco"); entero = False
+    # Si copia los 300 MB antes del corte, no se ha probado nada: se borra y se corta antes. Con el nombre final y sin estar entero, es un fallo.
+    for pausa in (.15, .05, 0, 0, 0):
+        p = subprocess.Popen([exe, "copiar", r, d], stderr=subprocess.DEVNULL)
+        for _ in range(2000):
+            time.sleep(.002)
+            if os.path.exists(j(d, "gordo.bin.trasvase-parcial")) or os.path.exists(j(d, "gordo.bin")): break
+        time.sleep(pausa); p.kill(); p.wait(); q = j(d, "gordo.bin"); entero = os.path.exists(q) and open(q, "rb").read() == open(j(r, "gordo.bin"), "rb").read()
+        if not entero: break
+        shutil.rmtree(d)
+    di("a medias nunca parece terminado", not entero and not os.path.exists(q), "no he podido cortarla a tiempo" if entero else "tiene el nombre final y no está entero")
     c, e = tv("copiar", r, d); di("al repetir, termina lo que faltaba", c == 0 and foto(d) == foto(r), e); di("no deja restos provisionales", not [x for x in foto(d) if "parcial" in x])
     print("Sin sitio"); r = j(A, "seis"); os.makedirs(r); q = j(r, "hueco.bin"); open(q, "w").close(); subprocess.run(["fsutil", "sparse", "setflag", q], stdout=subprocess.DEVNULL); h = k.CreateFileW(q, 0x40000000, 0, None, 3, 0, None)
     # Nada de truncate(): en Windows escribe los 900 GB de ceros. Esto sólo mueve el final del archivo.

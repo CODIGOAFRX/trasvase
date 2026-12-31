@@ -1,0 +1,151 @@
+/// Cómo se hablan la ventana y el proceso con permiso de administrador que copia discos enteros.
+/// Es una hoja de memoria común: la ventana deja el pedido y el otro va apuntando cómo va.
+namespace trasvase.encargo
+
+pub shareable extern service Hoja {
+    fn crear(h: u64, seguridad: Option<trasvase.win.Puntero>, proteccion: u32, alto: u32, bajo: u32, @ptr nombre: [u16]) -> u64 = "CreateFileMappingW";
+    fn abrir(acceso: u32, hereda: i32, @ptr nombre: [u16]) -> u64 = "OpenFileMappingW";
+    fn ver(h: u64, acceso: u32, alto: u32, bajo: u32, n: u64) -> Option<trasvase.win.Puntero> = "MapViewOfFile";
+    fn programa(h: u64, @ptr mut ruta: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn lanzar(
+        ventana: Option<trasvase.win.Puntero>, @ptr verbo: [u16], @ptr ruta: [u16], @ptr param: [u16], carpeta: Option<trasvase.win.Puntero>, modo: i32,
+    ) -> u64 = "ShellExecuteW";
+}
+
+@derive(Copy, Eq) pub enum Que { Clonar, Guardar, Recuperar }
+
+@derive(Eq)
+pub struct Pedido {
+    que: Que
+    /// Discos por su huella, no sólo por su número: el número puede cambiar al enchufar otro.
+    de: u32
+    huella_de: str
+    a: u32
+    huella_a: str
+    /// La imagen, al guardar o al recuperar.
+    ruta: str
+    /// Que la partición principal ocupe lo que sobre en el disco nuevo.
+    estirar: bool
+    /// Las pruebas sólo pueden tocar discos virtuales.
+    solo_virtuales: bool
+}
+
+@derive(Copy, Eq) pub enum Fase { Nada, Esperando, Preparando, Congelando, Copiando, Comprobando, Rematando, Terminado, Cancelado, Fallo }
+
+pub const CELDAS: u64 = 1000
+pub const TAM: u64 = 65_536
+// Cancelar y pausar van en 0 y 8, igual que en `trasvase.copia.Mando`.
+priv const D_LATIDO_PADRE: u64 = 1024
+priv const D_LATIDO_HIJO: u64 = 1032
+priv const D_FASE: u64 = 1040
+priv const D_TOTAL: u64 = 1048
+priv const D_COPIADO: u64 = 1056
+priv const D_COMPROBADO: u64 = 1064
+priv const D_CELDAS: u64 = 2048
+priv const D_PEDIDO: u64 = 4096
+priv const D_MENSAJE: u64 = 20_480
+priv const MAX_TEXTO: u64 = 8000
+
+@derive(Eq)
+pub struct Estado { fase: Fase, total: u64, copiado: u64, comprobado: u64, celdas: Vec<u8>, mensaje: str }
+
+fn num(f: Fase) -> u64 {
+    match f { .Nada => 0, .Esperando => 1, .Preparando => 2, .Congelando => 3, .Copiando => 4, .Comprobando => 5, .Rematando => 6, .Terminado => 7, .Cancelado => 8, .Fallo => 9 }
+}
+fn fase_de(n: u64) -> Fase {
+    match n { 1 => .Esperando, 2 => .Preparando, 3 => .Congelando, 4 => .Copiando, 5 => .Comprobando, 6 => .Rematando, 7 => .Terminado, 8 => .Cancelado, 9 => .Fallo, _ => .Nada }
+}
+
+fn poner_texto(dir: u64, s: str) needs { trasvase.win.Sys } {
+    let b = std.bytes.of_str(s)
+    let n = if b.len() > MAX_TEXTO { 0 } else { b.len() }
+    if n > 0 { trasvase.mem.poner(dir + 8, b) }
+    trasvase.mem.poner_u64(dir, n)
+}
+fn texto(dir: u64) -> str needs { trasvase.win.Sys } {
+    let n = trasvase.mem.u64_en(dir)
+    if n == 0 || n > MAX_TEXTO { return "" }
+    std.text.from_utf8_slice(trasvase.mem.leer(dir + 8, n)) catch { std.Malformed { .. } => "" }
+}
+
+/// La ruta de este mismo programa, que es quien se lanza con permiso.
+pub fn este_programa() -> str needs { Hoja } {
+    let r: Vec<u16> = Vec.filled(2048, 0)
+    let _ = Hoja.programa(0, mut r, 2047)
+    trasvase.win.texto(r)
+}
+
+/// Un pedido en una línea por dato. Las rutas de Windows no pueden llevar saltos de línea.
+fn escribir(p: Pedido) -> str {
+    let que = match p.que { .Clonar => "clonar", .Guardar => "guardar", .Recuperar => "recuperar" }
+    "${que}\n${p.de}\n${p.huella_de}\n${p.a}\n${p.huella_a}\n${p.ruta}\n${p.estirar}\n${p.solo_virtuales}\nfin"
+}
+
+pub fn leer_pedido(dir: u64) -> Option<Pedido> needs { trasvase.win.Sys } {
+    let v: Vec<str> = []
+    for x in texto(dir + D_PEDIDO).split("\n") { v.push(x.clone()) }
+    if v.len() != 9 || v[8] != "fin" { return .None }
+    let que: Que = match v[0] { "clonar" => .Clonar, "guardar" => .Guardar, "recuperar" => .Recuperar, _ => return .None }
+    let de = (try std.num.parse_u64(v[1])).ok() ?? 999
+    let a = (try std.num.parse_u64(v[3])).ok() ?? 999
+    if de > 999 || a > 999 { return .None }
+    .Some(Pedido { que, de: de.to_u32(), huella_de: v[2].clone(), a: a.to_u32(), huella_a: v[4].clone(), ruta: v[5].clone(), estirar: v[6] == "true", solo_virtuales: v[7] == "true" })
+}
+
+pub fn abrir_hoja(nombre: str) -> u64 needs { trasvase.win.Sys, Hoja } {
+    let h = Hoja.abrir(6, 0, std.sys.utf8_to_utf16_nul(nombre))
+    if h == 0 { 0 } else { trasvase.win.direccion(Hoja.ver(h, 6, 0, 0, TAM)) }
+}
+
+/// Lo que publica el proceso que copia.
+pub fn publicar(dir: u64, f: Fase, total: u64, copiado: u64, comprobado: u64, celdas: Vec<u8>, mensaje: str) needs { trasvase.win.Sys } {
+    trasvase.mem.poner_u64(dir + D_TOTAL, total)
+    trasvase.mem.poner_u64(dir + D_COPIADO, copiado)
+    trasvase.mem.poner_u64(dir + D_COMPROBADO, comprobado)
+    if celdas.len() == CELDAS { trasvase.mem.poner(dir + D_CELDAS, celdas) }
+    poner_texto(dir + D_MENSAJE, mensaje)
+    trasvase.mem.poner_u64(dir + D_FASE, num(f))
+    trasvase.mem.poner_u64(dir + D_LATIDO_HIJO, trasvase.mem.u64_en(dir + D_LATIDO_HIJO) + 1)
+}
+pub fn latido_padre(dir: u64) -> u64 needs { trasvase.win.Sys } { trasvase.mem.u64_en(dir + D_LATIDO_PADRE) }
+
+pub fn mirar(dir: u64) -> Estado needs { trasvase.win.Sys } {
+    Estado {
+        fase: fase_de(trasvase.mem.u64_en(dir + D_FASE)), total: trasvase.mem.u64_en(dir + D_TOTAL), copiado: trasvase.mem.u64_en(dir + D_COPIADO)
+        comprobado: trasvase.mem.u64_en(dir + D_COMPROBADO), celdas: trasvase.mem.leer(dir + D_CELDAS, CELDAS), mensaje: texto(dir + D_MENSAJE)
+    }
+}
+
+fn mal(m: str) -> Estado { Estado { fase: .Fallo, total: 0, copiado: 0, comprobado: 0, celdas: [], mensaje: m.clone() } }
+
+/// Lanza el proceso con permiso y espera a que acabe. Windows pregunta una sola vez.
+/// `avisa` recibe el estado cada décima de segundo. Devuelve el último.
+pub fn hacer(p: Pedido, programa: str, clave: u64, mando: trasvase.copia.Mando, avisa: (Estado) -> ()) -> Estado needs { trasvase.win.Sys, Hoja } {
+    let nombre = "Local\\Trasvase-disco-${clave}"
+    let h = Hoja.crear(trasvase.win.SIN_HANDLE, .None, 4, 0, TAM.to_u32(), std.sys.utf8_to_utf16_nul(nombre))
+    if h == 0 || trasvase.win.Sys.ultimo_error() == 183 { return mal("No he podido preparar la copia. Prueba otra vez.") }
+    defer { let _ = trasvase.win.Sys.cerrar(h) }
+    let dir = trasvase.win.direccion(Hoja.ver(h, 6, 0, 0, TAM))
+    if dir == 0 { return mal("No queda memoria.") }
+    poner_texto(dir + D_PEDIDO, escribir(p))
+    trasvase.mem.poner_u64(dir + D_FASE, 1)
+    let r = Hoja.lanzar(.None, std.sys.utf8_to_utf16_nul("runas"), std.sys.utf8_to_utf16_nul(programa), std.sys.utf8_to_utf16_nul("--disco ${nombre}"), .None, 0)
+    if r <= 32 { return mal(if r == 5 { "Hace falta permiso de administrador para copiar un disco entero. No se ha tocado nada." } else { "Windows no ha podido abrir la parte que copia discos (${r})." }) }
+    let antes: u64 = 0
+    let callado: u64 = 0
+    let e = mirar(dir)
+    loop {
+        trasvase.win.Sys.dormir(100)
+        trasvase.mem.poner_u64(dir + D_LATIDO_PADRE, trasvase.mem.u64_en(dir + D_LATIDO_PADRE) + 1)
+        trasvase.mem.poner_u64(dir, if mando.cancelado() { 1 } else { 0 })
+        trasvase.mem.poner_u64(dir + 8, if mando.en_pausa() { 1 } else { 0 })
+        e = mirar(dir)
+        avisa(e)
+        if e.fase is .Terminado | .Cancelado | .Fallo { return e }
+        let l = trasvase.mem.u64_en(dir + D_LATIDO_HIJO)
+        callado = if l == antes { callado + 1 } else { 0 }
+        antes = l
+        // Un minuto sin una señal: el otro proceso ya no está.
+        if callado > 600 { return mal("La copia se ha cortado sin terminar. El disco de origen no se ha tocado; el de destino no vale todavía.") }
+    }
+}

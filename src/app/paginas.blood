@@ -1,4 +1,4 @@
-/// Las cinco pantallas.
+/// Las pantallas. «Clonar» está en `clonar.blood`.
 namespace trasvase.ventana
 
 pub const LADO: f32 = 232.0
@@ -10,9 +10,10 @@ pub fn dibujar(s: App, mut v: ui.View<Msg>) {
     v.row("raiz", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(fondo()) }) }) { mut v =>
         lateral(s, mut v)
         v.rect("filete", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(filete()) }) })
-        let nombre = match s.pagina { .Discos => "discos", .Espacio => "espacio", .Comparar => "comparar", .Trasvases => "trasvases", .Mudanzas => "mudanzas" }
+        let nombre = match s.pagina { .Discos => "discos", .Espacio => "espacio", .Comparar => "comparar", .Trasvases => "trasvases", .Mudanzas => "mudanzas", .Clonar => "clonar", .Version => "version" }
         v.scroll("desliza-${nombre}", ui.Box { h: .Fill }) { mut v =>
             v.col("pagina", ui.Box { gap: 22.0, style: v.style(ui.Style { pad: ui.Insets { left: MARGEN, top: 28.0, right: MARGEN, bottom: 36.0 }, fade_enter: true, enter_dy: 8.0, transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
+                aviso_version(s, mut v)
                 if !s.aviso.is_empty() { aviso(s, mut v, ancho) }
                 match s.pagina {
                     .Discos => discos(s, mut v, ancho)
@@ -20,6 +21,8 @@ pub fn dibujar(s: App, mut v: ui.View<Msg>) {
                     .Comparar => comparar(s, mut v, ancho)
                     .Trasvases => trasvases(s, mut v, ancho)
                     .Mudanzas => mudanzas(s, mut v, ancho)
+                    .Clonar => clonar(s, mut v, ancho)
+                    .Version => version(s, mut v, ancho)
                 }
             }
         }
@@ -70,6 +73,8 @@ fn lateral(s: App, mut v: ui.View<Msg>) {
         entrada(s, mut v, .Comparar, "Comparar", "")
         entrada(s, mut v, .Trasvases, "Trasvases", if en_marcha { "${s.foto.tanto()} %" } else { "" })
         entrada(s, mut v, .Mudanzas, "Mudanzas", if s.filas.is_empty() { "" } else { "${s.filas.len()}" })
+        entrada(s, mut v, .Clonar, "Clonar", if s.moviendo is .Some(.Disco { .. }) { "${s.disco.tanto()} %" } else { "" })
+        entrada(s, mut v, .Version, "Actualizaciones", if s.version is .Hay { .. } | .Bajando { .. } | .Lista { .. } { "1" } else { "" })
         v.space()
         v.spacer("aire", .Fill, .Fill)
         for i in 0..s.volumenes.len() {
@@ -150,7 +155,7 @@ fn disco(s: App, mut v: ui.View<Msg>, d: trasvase.discos.Volumen, ancho: f32) {
     let dentro = ancho - 42.0
     v.col("v${d.letra}", ui.Box { gap: 16.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(20.0) }) }) { mut v =>
         v.row("arriba", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            titulo(mut v, "n", nombre_disco(d), trasvase.texto.recortar(que_es(d), 48), 16.0)
+            titulo(mut v, "n", nombre_disco(d), trasvase.texto.recortar(que_es(d), if ancho < 960.0 { 34 } else { 48 }), 16.0)
             v.space()
             boton(mut v, "m", if s.midiendo == d.letra { "Midiendo…" } else { "Medir velocidad" }, .Medir { letra: d.letra.clone() }, .Normal, !s.midiendo.is_empty() || d.red || d.nube)
             boton(mut v, "o", "Ver qué ocupa", .Entrar { ruta: "${d.letra}:\\" })
@@ -291,12 +296,12 @@ fn selector(s: App, mut v: ui.View<Msg>, ancho: f32) {
     let dentro = ancho - 30.0
     v.col("selector", ui.Box { gap: 10.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(azul()), pad: ui.Insets.all(14.0), fade_enter: true, enter_dy: -8.0, transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
         v.row("cab", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            let que = match s.selector { .Some(.De) => "Origen", .Some(.A) => "Destino", .Some(.MuDe) => "Carpeta", _ => "Adónde" }
+            let que = match s.selector { .Some(.De) => "Origen", .Some(.A) => "Destino", .Some(.MuDe) => "Carpeta", .Some(.Img) => "Imagen", _ => "Adónde" }
             titulo(mut v, "t", que, if s.sel_ruta.is_empty() { "Elige un disco." } else { trasvase.texto.recortar(s.sel_ruta, ((dentro - 420.0) / (16.0 * PASO)).to_u64()) }, 16.0)
             v.space()
             if !s.sel_ruta.is_empty() {
                 boton(mut v, "arriba", "Subir", .SelEntrar { ruta: trasvase.win.padre(s.sel_ruta) ?? "" })
-                boton(mut v, "esta", "Elegir esta carpeta", .SelAceptar, .Principal)
+                if !(s.selector is .Some(.Img)) { boton(mut v, "esta", "Elegir esta carpeta", .SelAceptar, .Principal) }
             }
             boton(mut v, "no", "Cerrar", .SelCerrar, .Callado)
         }
@@ -305,15 +310,26 @@ fn selector(s: App, mut v: ui.View<Msg>, ancho: f32) {
             v.col("l", ui.Box { gap: 2.0 }) { mut v =>
                 if s.sel_ruta.is_empty() {
                     for d in s.volumenes { linea(mut v, nombre_disco(d), "${trasvase.texto.peso(d.libre)} libres", "${d.letra}:\\", dentro) }
-                } else if s.sel_carpetas.is_empty() && s.sel_fallo.is_empty() {
-                    di(mut v, "vacia", "No tiene carpetas dentro.", NORMAL, tenue())
+                } else if s.sel_carpetas.is_empty() && s.sel_archivos.is_empty() && s.sel_fallo.is_empty() {
+                    di(mut v, "vacia", if s.selector is .Some(.Img) { "Aquí no hay ninguna imagen (.vhdx)." } else { "No tiene carpetas dentro." }, NORMAL, tenue())
                 }
+                for a in s.sel_archivos { linea_archivo(mut v, a, trasvase.win.unir(s.sel_ruta, a), dentro) }
                 for i in 0..s.sel_carpetas.len() {
                     if i >= 400 { break }
                     linea(mut v, s.sel_carpetas[i], "", trasvase.win.unir(s.sel_ruta, s.sel_carpetas[i]), dentro)
                 }
             }
         }
+    }
+}
+
+fn linea_archivo(mut v: ui.View<Msg>, nombre: str, r: str, ancho: f32) {
+    v.row("a-${nombre}", ui.Box { h: .Fixed(32.0), align: .Center, style: v.style(ui.Style { bg: .Some(panel()), hover_bg: .Some(alto()), pressed_bg: .Some(tinta(0x303030)), pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+        v.on_click(.Escribir { c: .Img, s: r.clone() })
+        v.describe_click_label("Elegir ${nombre}")
+        di_fijo(mut v, "n", nombre, ancho - 120.0, blanco(), false, true)
+        v.space()
+        di(mut v, "d", "imagen", NORMAL, azul_claro())
     }
 }
 

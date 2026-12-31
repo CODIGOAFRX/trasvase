@@ -1,0 +1,77 @@
+/// Pantalla «Actualizaciones» y el aviso que sale en las demás cuando hay una versión nueva.
+namespace trasvase.ventana
+
+/// Aviso discreto en cualquier pantalla. «Luego» lo quita hasta la próxima vez que se abra Trasvase.
+fn aviso_version(s: App, mut v: ui.View<Msg>) {
+    let .Hay { p } = s.version else { return }
+    if s.pagina == .Version || s.version_luego == p.numero { return }
+    v.row("version-nueva", ui.Box { gap: 14.0, align: .Center, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.xy(14.0, 10.0), fade_enter: true, fade_exit: true, enter_dy: -6.0 }) }) { mut v =>
+        v.rect("m", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { bg: .Some(azul_claro()) }) })
+        v.decorative()
+        di(mut v, "t", "Hay una versión nueva, la ${p.numero}.", NORMAL, blanco())
+        v.describe_live_polite()
+        v.space()
+        boton(mut v, "ver", "Ver qué trae", .Ir { p: .Version })
+        boton(mut v, "luego", "Luego", .LuegoVersion, .Callado)
+    }
+}
+
+fn version(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let buscando = s.version is .Buscando | .Bajando { .. }
+    cabecera(mut v, "Actualizaciones", "Tienes la ${trasvase.version.ACTUAL}.", ancho, 200.0, { mut v =>
+        boton(mut v, "busca", if s.version is .Buscando { "Buscando…" } else { "Buscar ahora" }, .BuscarVersion, .Normal, buscando || s.version is .Lista { .. })
+    })
+    v.col("estado", ui.Box { gap: 14.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(20.0) }) }) { mut v =>
+        let w = ancho - 42.0
+        match s.version {
+            .Nada | .Buscando => renglon(mut v, "t", "Preguntando a GitHub por la última versión…", w, gris())
+            .AlDia => {
+                titulo(mut v, "t", "Estás al día", "", 16.0)
+                v.describe_live_polite()
+                renglon(mut v, "q", "Trasvase lo mira al abrirse y cada seis horas mientras está abierto.", w, gris())
+            }
+            .Fallo { motivo } => {
+                renglon(mut v, "t", motivo, w, naranja())
+                v.describe_live_polite()
+            }
+            .Hay { p } => {
+                titulo(mut v, "t", "Trasvase ${trasvase.texto.recortar(p.numero, 20)}", "${trasvase.texto.peso(p.tam)}", 16.0)
+                notas(mut v, p.notas, w)
+                renglon(mut v, "q", if s.ocupado() { "Hay un trabajo en marcha. Podrás actualizar cuando acabe." } else { "Trasvase se cerrará, se actualizará y volverá a abrirse." }, w, gris())
+                v.row("b", ui.Box { gap: 8.0 }) { mut v => boton(mut v, "va", "Actualizar", .Actualizar, .Principal, s.ocupado()) }
+            }
+            .Bajando { p, hechos } => {
+                titulo(mut v, "t", "Bajando la ${trasvase.texto.recortar(p.numero, 20)}", "${trasvase.texto.peso(hechos)} de ${trasvase.texto.peso(p.tam)}", 16.0)
+                carril(mut v, "l", std.num.max<f32>(w, 40.0), (hechos.to_f64() / std.num.max<u64>(p.tam, 1).to_f64()).to_f32(), azul_claro())
+            }
+            .Lista { p, .. } => {
+                titulo(mut v, "t", "La ${trasvase.texto.recortar(p.numero, 20)} está lista", "", 16.0)
+                renglon(mut v, "q", if s.ocupado() { "Se podrá instalar cuando acabe el trabajo que hay en marcha." } else { "Trasvase se cerrará, se actualizará y volverá a abrirse." }, w, gris())
+                v.row("b", ui.Box { gap: 8.0 }) { mut v => boton(mut v, "va", "Instalar ahora", .Actualizar, .Principal, s.ocupado()) }
+            }
+        }
+    }
+}
+
+fn renglon(mut v: ui.View<Msg>, key: str, s: str, w: f32, c: ui.Color) {
+    v.text_box(key, s, .Fixed(w), .Hug, v.style(ui.Style { font: ui.Font { line_height: 20.0, ..letra(NORMAL, false) }, color: .Some(c) }))
+}
+
+/// Las notas vienen en Markdown sencillo: se enseñan como líneas, sin sus marcas.
+fn notas(mut v: ui.View<Msg>, s: str, w: f32) {
+    v.col("notas", ui.Box { gap: 4.0 }) { mut v =>
+        let n: u64 = 0
+        for cruda in s.replace("\r", "").split("\n") {
+            let l = cruda.replace("**", "").replace("`", "").trim()
+            while l.starts_with("#") || l.starts_with("- ") { l = l[1..l.len()].trim() }
+            if l.is_empty() { continue }
+            if n >= 14 { break }
+            v.row("n${n}", ui.Box { gap: 10.0 }) { mut v =>
+                v.col("p", ui.Box { w: .Fixed(5.0), pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("c", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(tenue()) }) }) }
+                v.decorative()
+                renglon(mut v, "t", l, w - 15.0, blanco())
+            }
+            n += 1
+        }
+    }
+}

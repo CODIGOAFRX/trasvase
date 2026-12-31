@@ -1,0 +1,198 @@
+/// Deja el disco nuevo apuntándose a sí mismo: menú de arranque, letras de unidad y recuperación.
+/// Sin esto, un clon arranca buscando el disco viejo.
+namespace trasvase.arranque
+
+/// Un identificador viejo y el que lo sustituye.
+@derive(Eq) pub struct Cambio { de: [u8; 16], a: [u8; 16] }
+
+/// Cambia los identificadores dentro de unos datos. Devuelve cuántos ha encontrado.
+pub fn cambiar(mut d: Vec<u8>, cambios: Vec<Cambio>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= d.len() {
+        let hecho = false
+        for c in cambios {
+            let k: u64 = 0
+            while k < 16 && d[i + k] == c.de[k] { k += 1 }
+            if k == 16 {
+                for j in 0..16u64 { d[i + j] = c.a[j] }
+                hecho = true
+                break
+            }
+        }
+        if hecho {
+            n += 1
+            i += 16
+        } else { i += 1 }
+    }
+    n
+}
+
+// ------------------------------------------------------------ Archivos de registro
+//
+// El registro de un Windows en marcha está siempre a medias: lo último está en sus diarios (.LOG1 y .LOG2) y
+// Windows lo junta al arrancar. Si se cambia sólo el archivo, el diario deshace el cambio. Así que se hace lo
+// mismo que haría Windows: juntar los diarios, cambiar lo que toca y dejarlo limpio.
+// `RegLoadKey` no vale: en Windows 11 26300 ya no carga registros ajenos, y `RegLoadAppKey` no abre un SYSTEM.
+
+fn girar(x: u32, n: u32) -> u32 { (x << n) | (x >> (32 - n)) }
+fn sumar(a: u32, b: u32) -> u32 { ((a.to_u64() + b.to_u64()) & 0xFFFF_FFFF).to_u32() }
+
+fn mezclar(mut a: u32, mut b: u32) {
+    b = b ^ a
+    a = sumar(girar(a, 20), b)
+    b = girar(b, 9) ^ a
+    a = sumar(girar(a, 27), b)
+    b = girar(b, 19)
+}
+
+/// Marvin32 con la semilla que usa Windows en los diarios.
+fn marvin(d: [u8], desde: u64, hasta: u64) -> u64 {
+    let a: u32 = 0x7A4E_55C5
+    let b: u32 = 0x82EF_4D88
+    let i = desde
+    while i + 4 <= hasta {
+        a = sumar(a, trasvase.win.u32_en(d, i))
+        mezclar(mut a, mut b)
+        i += 4
+    }
+    let r: u32 = 0
+    let k: u32 = 0
+    while i < hasta {
+        r = r | (d[i].to_u32() << (k * 8))
+        i += 1
+        k += 1
+    }
+    a = sumar(a, r | (0x80u32 << (k * 8)))
+    mezclar(mut a, mut b)
+    mezclar(mut a, mut b)
+    (b.to_u64() << 32) | a.to_u64()
+}
+
+/// Suma de comprobación de la cabecera.
+fn cabecera(d: [u8]) -> u32 {
+    let x: u32 = 0
+    for i in 0..127u64 { x = x ^ trasvase.win.u32_en(d, i * 4) }
+    if x == 0 { 1 } else if x == 0xFFFF_FFFF { 0xFFFF_FFFE } else { x }
+}
+
+fn es_registro(d: [u8], minimo: u64) -> bool {
+    d.len() >= minimo && trasvase.win.u32_en(d, 0) == 0x6667_6572 && cabecera(d) == trasvase.win.u32_en(d, 508)
+}
+
+/// Junta los diarios con el registro y lo deja limpio. Devuelve si ha quedado bien.
+pub fn juntar(mut p: Vec<u8>, uno: Vec<u8>, dos: Vec<u8>) -> bool {
+    if !es_registro(p, 4096) { return false }
+    let desde = trasvase.win.u32_en(p, 8)
+    if trasvase.win.u32_en(p, 4) == desde { return true }
+    let a = es_registro(uno, 512)
+    let b = es_registro(dos, 512)
+    let antes_uno = a && (!b || trasvase.win.u32_en(uno, 4) <= trasvase.win.u32_en(dos, 4))
+    let sigue: Option<u32> = .None
+    if antes_uno {
+        aplicar(mut p, uno, desde, mut sigue)
+        if b { aplicar(mut p, dos, desde, mut sigue) }
+    } else {
+        if b { aplicar(mut p, dos, desde, mut sigue) }
+        if a { aplicar(mut p, uno, desde, mut sigue) }
+    }
+    let .Some(n) = sigue else { return false }
+    trasvase.win.poner_u32(mut p, 4, n)
+    trasvase.win.poner_u32(mut p, 8, n)
+    let c = cabecera(p)
+    trasvase.win.poner_u32(mut p, 508, c)
+    true
+}
+
+/// Aplica, en orden y sin saltos, los apuntes de un diario. Uno que no cuadre es el final: ahí se cortó.
+fn aplicar(mut p: Vec<u8>, l: Vec<u8>, desde: u32, mut sigue: Option<u32>) {
+    let o: u64 = 512
+    while o + 40 <= l.len() && trasvase.win.u32_en(l, o) == 0x454C_7648 {
+        let t = trasvase.win.u32_en(l, o + 4).to_u64()
+        if t < 512 || t % 512 != 0 || o + t > l.len() { return }
+        if marvin(l, o + 40, o + t) != trasvase.win.u64_en(l, o + 24) || marvin(l, o, o + 32) != trasvase.win.u64_en(l, o + 32) { return }
+        let n = trasvase.win.u32_en(l, o + 12)
+        let toca = match sigue { .Some(x) => n == x, .None => n >= desde }
+        if toca {
+            let tam = trasvase.win.u32_en(l, o + 16)
+            let paginas = trasvase.win.u32_en(l, o + 20).to_u64()
+            while p.len() < 4096 + tam.to_u64() { p.push(0) }
+            let q = o + 40 + paginas * 8
+            for i in 0..paginas {
+                let a = 4096 + trasvase.win.u32_en(l, o + 40 + i * 8).to_u64()
+                let k = trasvase.win.u32_en(l, o + 44 + i * 8).to_u64()
+                if q + k > o + t || a + k > p.len() { return }
+                for j in 0..k { p[a + j] = l[q + j] }
+                q += k
+            }
+            trasvase.win.poner_u32(mut p, 40, tam)
+            sigue = .Some(n + 1)
+        } else if sigue is .Some(_) { return }
+        o += t
+    }
+}
+
+/// Cambia los identificadores en un archivo de registro (el menú de arranque también lo es).
+/// Devuelve cuántos ha cambiado, o el error de Windows.
+pub fn en_registro(archivo: str, cambios: Vec<Cambio>) -> u64 needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let p = leer_archivo(archivo)?
+    let nada: Vec<u8> = []
+    let uno = leer_archivo("${archivo}.LOG1") catch { trasvase.win.Fallo { .. } => nada.clone() }
+    let dos = leer_archivo("${archivo}.LOG2") catch { trasvase.win.Fallo { .. } => nada.clone() }
+    // 1009: el registro está dañado.
+    if !juntar(mut p, uno, dos) { fail trasvase.win.Fallo { codigo: 1009, ruta: archivo.clone() } }
+    let n = cambiar(mut p, cambios)
+    escribir_archivo(archivo, p)?
+    // Con el registro limpio los diarios ya no cuentan. Se les borra la cabecera para que no haya duda.
+    for l in ["${archivo}.LOG1", "${archivo}.LOG2"] {
+        let d = leer_archivo(l) catch { trasvase.win.Fallo { .. } => continue }
+        if d.len() < 512 { continue }
+        for i in 0..512u64 { d[i] = 0 }
+        escribir_archivo(l, d)?
+    }
+    n
+}
+
+pub fn leer_archivo(ruta: str) -> Vec<u8> needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let h = trasvase.win.Sys.abrir(trasvase.win.ancha(ruta), trasvase.win.LEER, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, trasvase.win.SEMANTICA_COPIA, 0)
+    if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    defer { let _ = trasvase.win.Sys.cerrar(h) }
+    let largo: i64 = 0
+    // Ningún registro llega a 2 GB.
+    if trasvase.win.Sys.tam(h, mut largo) == 0 || largo < 0 || largo > 2_000_000_000 { fail trasvase.win.Fallo { codigo: 1009, ruta: ruta.clone() } }
+    let n = largo.to_u64()
+    if n == 0 { return [] }
+    let mem = trasvase.mem.pedir(n)
+    if mem == 0 { fail trasvase.win.Fallo { codigo: 8, ruta: ruta.clone() } }
+    defer trasvase.mem.soltar(mem)
+    let leidos: u32 = 0
+    if trasvase.win.Sys.leer(trasvase.win.puntero(h), trasvase.win.puntero(mem), n.to_u32(), mut leidos, .None) == 0 { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    if leidos.to_u64() != n { fail trasvase.win.Fallo { codigo: 38, ruta: ruta.clone() } }
+    trasvase.mem.leer(mem, n)
+}
+
+/// Escribe encima, conservando permisos y atributos, y espera a que llegue al disco.
+pub fn escribir_archivo(ruta: str, d: Vec<u8>) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let h = trasvase.win.Sys.abrir(trasvase.win.ancha(ruta), trasvase.win.ESCRIBIR, 0, .None, trasvase.win.ABRIR, trasvase.win.SEMANTICA_COPIA, 0)
+    if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    defer { let _ = trasvase.win.Sys.cerrar(h) }
+    let mem = trasvase.mem.pedir(d.len())
+    if mem == 0 { fail trasvase.win.Fallo { codigo: 8, ruta: ruta.clone() } }
+    defer trasvase.mem.soltar(mem)
+    trasvase.mem.poner(mem, d)
+    let n: u32 = 0
+    if trasvase.win.Sys.escribir(trasvase.win.puntero(h), trasvase.win.puntero(mem), d.len().to_u32(), mut n, .None) == 0 || n.to_u64() != d.len() || trasvase.win.Sys.cortar(h) == 0 || trasvase.win.Sys.vaciar(h) == 0 {
+        fail trasvase.win.Fallo { codigo: std.num.max<u32>(trasvase.win.Sys.ultimo_error(), 1), ruta: ruta.clone() }
+    }
+}
+
+/// `ReAgent.xml` dice en qué disco y a qué distancia del principio está la recuperación.
+pub fn recuperacion(texto: str, disco: Cambio, sitios: Vec<(u64, u64)>) -> str {
+    let viejo = trasvase.fisico.guid(disco.de)
+    let nuevo = trasvase.fisico.guid(disco.a)
+    let out = texto.replace(viejo, nuevo).replace(viejo.upper(), nuevo)
+    // Con una marca de por medio: el sitio nuevo de una puede ser el viejo de otra.
+    for i in 0..sitios.len() { out = out.replace("offset=\"${sitios[i].0}\"", "offset=\"@${i}@\"") }
+    for i in 0..sitios.len() { out = out.replace("offset=\"@${i}@\"", "offset=\"${sitios[i].1}\"") }
+    out
+}

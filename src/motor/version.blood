@@ -1,0 +1,161 @@
+/// Actualizaciones: pregunta a GitHub por la última versión publicada, la baja y comprueba que es la que dice ser.
+/// No envía nada de este ordenador: sólo pide la página pública de la última versión.
+namespace trasvase.version
+
+/// La versión de este programa. Tiene que coincidir con `package.blood` y con el instalador.
+pub const ACTUAL: str = "1.1.0"
+
+priv const SITIO: str = "https://github.com/CODIGOAFRX/trasvase/releases/download/"
+priv const INSTALADOR: str = "Instalar-Trasvase.exe"
+/// El instalador pesa unos 3 MB. Algo mucho mayor no es el instalador.
+priv const TOPE: u64 = 100_000_000
+
+pub shareable extern service Red {
+    fn abrir(@ptr agente: [u16], modo: u32, proxy: Option<trasvase.win.Puntero>, salta: Option<trasvase.win.Puntero>, flags: u32) -> u64 = "WinHttpOpen";
+    fn plazos(h: u64, nombre: i32, conectar: i32, enviar: i32, recibir: i32) -> i32 = "WinHttpSetTimeouts";
+    fn conectar(h: u64, @ptr servidor: [u16], puerto: u16, cero: u32) -> u64 = "WinHttpConnect";
+    fn pedir(
+        h: u64, @ptr verbo: [u16], @ptr ruta: [u16], version: Option<trasvase.win.Puntero>, de: Option<trasvase.win.Puntero>
+        acepta: Option<trasvase.win.Puntero>, flags: u32,
+    ) -> u64 = "WinHttpOpenRequest";
+    fn enviar(h: u64, cab: Option<trasvase.win.Puntero>, n: u32, datos: Option<trasvase.win.Puntero>, nd: u32, total: u32, ctx: u64) -> i32 = "WinHttpSendRequest";
+    fn recibir(h: u64, r: Option<trasvase.win.Puntero>) -> i32 = "WinHttpReceiveResponse";
+    fn cabecera(h: u64, que: u32, nombre: Option<trasvase.win.Puntero>, mut valor: u32, mut n: u32, i: Option<trasvase.win.Puntero>) -> i32 = "WinHttpQueryHeaders";
+    fn leer(h: u64, @ptr mut b: [u8], n: u32, mut leidos: u32) -> i32 = "WinHttpReadData";
+    fn cerrar(h: u64) -> i32 = "WinHttpCloseHandle";
+    fn huella(alg: u64, clave: Option<trasvase.win.Puntero>, nc: u32, @ptr d: [u8], n: u32, @ptr mut sal: [u8], ns: u32) -> u32 = "BCryptHash";
+}
+
+@derive(Eq) pub struct Publicada { numero: str, notas: str, tam: u64, huella: str, url: str }
+
+@derive(Eq)
+pub enum Estado {
+    /// Aún no se ha mirado.
+    Nada
+    Buscando
+    AlDia
+    Hay { p: Publicada }
+    Bajando { p: Publicada, hechos: u64 }
+    /// Bajada y comprobada: falta cerrar Trasvase para instalarla.
+    Lista { p: Publicada, ruta: str }
+    Fallo { motivo: str }
+}
+
+@derive(Eq) pub struct No { motivo: str }
+
+@derive(std.Json) struct Recurso { name: str = "", size: u64 = 0, digest: Option<str> = .None, browser_download_url: str = "" }
+@derive(std.Json) struct Respuesta { tag_name: str = "", body: Option<str> = .None, assets: Vec<Recurso> = [] }
+
+fn partes(v: str) -> Option<[u64; 3]> {
+    let r: [u64; 3] = [0; 3]
+    let i: u64 = 0
+    for x in v.split(".") {
+        if i > 2 || x.is_empty() || x.len() > 6 { return .None }
+        r[i] = (try std.num.parse_u64(x)).ok() ?? { return .None }
+        i += 1
+    }
+    if i == 3 { .Some(r) } else { .None }
+}
+
+/// ¿Es `nueva` posterior a `vieja`? Algo que no se entiende nunca lo es.
+pub fn posterior(nueva: str, vieja: str) -> bool {
+    if partes(nueva) is .Some(a) && partes(vieja) is .Some(b) {
+        for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    }
+    false
+}
+
+/// Entiende lo que contesta GitHub. Sólo acepta el instalador de este repositorio y con su huella.
+pub fn entender(json: str) -> Option<Publicada> {
+    let r = std.json.decode<Respuesta>(json) catch { std.json.Bad { .. } => return .None }
+    let numero = if r.tag_name.starts_with("v") { r.tag_name[1..r.tag_name.len()].clone() } else { r.tag_name.clone() }
+    if partes(numero) is .None { return .None }
+    for x in r.assets {
+        if x.name != INSTALADOR { continue }
+        let h = (x.digest ?? "").lower()
+        if x.browser_download_url != "${SITIO}${r.tag_name}/${INSTALADOR}" || !h.starts_with("sha256:") || h.len() != 71 || x.size == 0 || x.size > TOPE { return .None }
+        return .Some(Publicada { numero, notas: r.body ?? "", tam: x.size, huella: h[7..71].clone(), url: x.browser_download_url.clone() })
+    }
+    .None
+}
+
+/// Pide una dirección por HTTPS. `avisa` recibe los bytes que lleva y dice si se sigue.
+fn traer(servidor: str, ruta: str, tope: u64, avisa: (u64) -> bool) -> Vec<u8> needs { Red } fails { No } {
+    let sin_red = "No he podido conectar con GitHub. Mira si tienes internet y prueba otra vez."
+    let h = Red.abrir(std.sys.utf8_to_utf16_nul("Trasvase/${ACTUAL}"), 4, .None, .None, 0)
+    if h == 0 { fail No { motivo: sin_red } }
+    defer { let _ = Red.cerrar(h) }
+    let _ = Red.plazos(h, 8000, 8000, 15_000, 20_000)
+    let c = Red.conectar(h, std.sys.utf8_to_utf16_nul(servidor), 443, 0)
+    if c == 0 { fail No { motivo: sin_red } }
+    defer { let _ = Red.cerrar(c) }
+    let q = Red.pedir(c, std.sys.utf8_to_utf16_nul("GET"), std.sys.utf8_to_utf16_nul(ruta), .None, .None, .None, 0x0080_0000)
+    if q == 0 { fail No { motivo: sin_red } }
+    defer { let _ = Red.cerrar(q) }
+    if Red.enviar(q, .None, 0, .None, 0, 0, 0) == 0 || Red.recibir(q, .None) == 0 { fail No { motivo: sin_red } }
+    let codigo: u32 = 0
+    let n: u32 = 4
+    let _ = Red.cabecera(q, 0x2000_0013, .None, mut codigo, mut n, .None)
+    if codigo == 403 || codigo == 429 { fail No { motivo: "GitHub pide esperar un rato antes de volver a preguntar." } }
+    if codigo != 200 { fail No { motivo: "GitHub ha contestado con el error ${codigo}." } }
+    let out: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled(65_536, 0)
+    loop {
+        let k: u32 = 0
+        if Red.leer(q, mut b, 65_536, mut k) == 0 { fail No { motivo: "Se ha cortado la conexión con GitHub." } }
+        if k == 0 { return out }
+        if out.len() + k.to_u64() > tope { fail No { motivo: "GitHub ha enviado algo que no esperaba." } }
+        for i in 0..k.to_u64() { out.push(b[i]) }
+        if !avisa(out.len()) { fail No { motivo: "Cancelado." } }
+    }
+}
+
+pub fn buscar() -> Publicada needs { Red } fails { No } {
+    let b = traer("api.github.com", "/repos/CODIGOAFRX/trasvase/releases/latest", 4_000_000, { (_n: u64) -> bool => true })?
+    let s = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "" }
+    let .Some(p) = entender(s) else { fail No { motivo: "No he entendido la respuesta de GitHub. Puedes descargarla de pedrogomez.dev/proyecto/trasvase." } }
+    p
+}
+
+pub fn huella(d: Vec<u8>) -> str needs { Red } {
+    let r: [u8; 32] = [0; 32]
+    // 0x41 es SHA-256 en la biblioteca de Windows.
+    if Red.huella(0x41, .None, 0, d, d.len().to_u32(), mut r, 32) != 0 { return "" }
+    let c = "0123456789abcdef"
+    let s = ""
+    for x in r {
+        let v = x.to_u64()
+        s.push(c[v / 16..v / 16 + 1])
+        s.push(c[v % 16..v % 16 + 1])
+    }
+    s
+}
+
+/// Baja el instalador a `carpeta` y devuelve su ruta. Si la huella no coincide, no se guarda.
+pub fn bajar(p: Publicada, carpeta: str, avisa: (u64) -> bool) -> str needs { Red, trasvase.win.Sys } fails { No } {
+    let b = traer("github.com", p.url["https://github.com".len()..p.url.len()], p.tam, avisa)?
+    if b.len() != p.tam || huella(b) != p.huella { fail No { motivo: "Lo que ha llegado no es el instalador publicado, así que lo he descartado. Prueba otra vez." } }
+    let ruta = "${carpeta}\\Instalar-Trasvase-${p.numero}.exe"
+    try {
+        trasvase.copia.asegurar_carpeta(carpeta)?
+        let h = trasvase.win.Sys.abrir(trasvase.win.ancha(ruta), trasvase.win.ESCRIBIR, 0, .None, trasvase.win.CREAR, trasvase.win.ATR_NORMAL, 0)
+        if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+        let _ = trasvase.win.Sys.cerrar(h)
+        trasvase.arranque.escribir_archivo(ruta, b)?
+    } catch { trasvase.win.Fallo { codigo, .. } => fail No { motivo: "No he podido guardar la descarga: ${trasvase.win.explicar(codigo).lower()}." } }
+    ruta
+}
+
+/// Abre el instalador, que cierra Trasvase si sigue abierto, lo sustituye y lo vuelve a abrir.
+pub fn instalar(ruta: str) -> bool needs { trasvase.encargo.Hoja } {
+    trasvase.encargo.Hoja.lanzar(.None, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(ruta), std.sys.utf8_to_utf16_nul("/SP- /SILENT /NOCANCEL /REABRIR"), .None, 1) > 32
+}
+
+/// Quita los instaladores ya usados.
+pub fn limpiar(carpeta: str) needs { trasvase.win.Sys } {
+    try {
+        for e in trasvase.arbol.listar(carpeta)? {
+            if e.nombre.starts_with("Instalar-Trasvase-") && e.nombre.ends_with(".exe") { let _ = trasvase.win.Sys.borrar(trasvase.win.ancha("${carpeta}\\${e.nombre}")) }
+        }
+    } catch { trasvase.win.Fallo { .. } => () }
+}

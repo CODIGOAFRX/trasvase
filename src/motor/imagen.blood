@@ -1,0 +1,773 @@
+/// Copiar un disco entero con Windows encendido: a otro disco, a un archivo o de un archivo a un disco.
+///
+/// Orden, que es lo que evita disgustos: se comprueba todo antes de borrar nada; se quita el reparto del
+/// destino; se copian los datos; se releen los dos lados; y sólo entonces se escribe el reparto nuevo.
+/// Un disco a medias queda vacío, nunca con pinta de estar entero.
+namespace trasvase.imagen
+
+pub shareable extern service Virt {
+    fn crear(
+        @ptr tipo: [u8], @ptr ruta: [u16], acceso: u32, sd: Option<trasvase.win.Puntero>, flags: u32, prov: u32, @ptr param: [u8]
+        solapado: Option<trasvase.win.Puntero>, mut h: u64,
+    ) -> u32 = "CreateVirtualDisk";
+    fn abrir(@ptr tipo: [u8], @ptr ruta: [u16], acceso: u32, flags: u32, param: Option<trasvase.win.Puntero>, mut h: u64) -> u32 = "OpenVirtualDisk";
+    fn enchufar(
+        h: u64, sd: Option<trasvase.win.Puntero>, flags: u32, prov: u32, param: Option<trasvase.win.Puntero>, solapado: Option<trasvase.win.Puntero>,
+    ) -> u32 = "AttachVirtualDisk";
+    fn donde(h: u64, mut n: u32, @ptr mut ruta: [u16]) -> u32 = "GetVirtualDiskPhysicalPath";
+    fn identificador(@ptr mut g: [u8]) -> u32 = "CoCreateGuid";
+}
+
+pub shareable extern service Permiso {
+    fn yo() -> u64 = "GetCurrentProcess";
+    fn abrir(p: u64, acceso: u32, mut h: u64) -> i32 = "OpenProcessToken";
+    fn buscar(donde: Option<trasvase.win.Puntero>, @ptr nombre: [u16], mut luid: u64) -> i32 = "LookupPrivilegeValueW";
+    fn dar(
+        h: u64, ninguno: i32, @ptr estado: [u8], n: u32, antes: Option<trasvase.win.Puntero>, m: Option<trasvase.win.Puntero>,
+    ) -> i32 = "AdjustTokenPrivileges";
+    fn despierto(estado: u32) -> u32 = "SetThreadExecutionState";
+}
+
+priv const MEGA: u64 = 1_048_576
+priv const TROZO: u64 = 4_194_304
+priv const HILOS: u64 = 4
+priv const CTL_BORRAR_REPARTO: u32 = 0x7_C100
+priv const CTL_CREAR_DISCO: u32 = 0x7_C058
+priv const CTL_PONER_REPARTO: u32 = 0x7_C054
+priv const CTL_ACTUALIZAR: u32 = 0x7_0140
+priv const CTL_BLOQUEAR: u32 = 0x9_0018
+priv const CTL_DESMONTAR: u32 = 0x9_0020
+priv const CTL_MAPA: u32 = 0x9_006F
+priv const CTL_NTFS: u32 = 0x9_0064
+priv const CTL_TRAMOS: u32 = 0x9_0073
+priv const CTL_CRECER: u32 = 0x9_00F0
+priv const CTL_SIN_LIMITE: u32 = 0x9_0083
+
+/// Adónde va cada partición. `nuevo` es lo que mide en el destino.
+@derive(Copy, Eq) pub struct Sitio { desde: u64, a: u64, largo: u64, nuevo: u64 }
+
+/// Lo que se guarda al final del disco para la segunda tabla de particiones.
+fn cola(sector: u32) -> u64 { 16_384 + sector.to_u64() }
+
+/// Reparte las particiones de `o` en un disco de `total` bytes. `None` si no caben.
+/// Al estirar crece la partición de datos más grande y lo que haya detrás se corre hacia el final.
+pub fn reparto(o: trasvase.fisico.Disco, total: u64, estirar: bool) -> Option<Vec<Sitio>> {
+    if o.partes.is_empty() || total < cola(o.sector) { return .None }
+    let fin: u64 = 0
+    let grande = o.partes.len()
+    for i in 0..o.partes.len() {
+        let p = o.partes[i]
+        if p.desde < fin { return .None }
+        fin = p.desde + p.largo
+        if p.clase is .Datos && p.sistema == "NTFS" && (grande == o.partes.len() || p.largo > o.partes[grande].largo) { grande = i }
+    }
+    let util = total - cola(o.sector)
+    if fin > util { return .None }
+    let extra = if estirar && grande < o.partes.len() { (util - fin) / MEGA * MEGA } else { 0 }
+    let v: Vec<Sitio> = []
+    for i in 0..o.partes.len() {
+        let p = o.partes[i]
+        v.push(Sitio { desde: p.desde, a: if i > grande { p.desde + extra } else { p.desde }, largo: p.largo, nuevo: if i == grande { p.largo + extra } else { p.largo } })
+    }
+    .Some(v)
+}
+
+/// Lo mínimo que tiene que medir un disco para que quepa `o`.
+pub fn minimo(o: trasvase.fisico.Disco) -> u64 {
+    let fin: u64 = 0
+    for p in o.partes { fin = std.num.max<u64>(fin, p.desde + p.largo) }
+    fin + cola(o.sector)
+}
+
+/// Por qué `d` no sirve para recibir a `o`, o `None` si sirve.
+pub fn no_sirve(o: trasvase.fisico.Disco, d: trasvase.fisico.Disco) -> Option<str> {
+    if d.numero == o.numero { return .Some("Es el disco que vas a copiar.") }
+    if d.intocable() is .Some(m) { return .Some(m) }
+    if d.sector != o.sector { return .Some("Trabaja con sectores de ${d.sector} bytes y el otro de ${o.sector}: la copia no funcionaría.") }
+    if d.total < minimo(o) { return .Some("Es demasiado pequeño para sus particiones.") }
+    .None
+}
+
+struct Trozo { fuente: u32, desde: u64, a: u64, largo: u32 }
+
+struct Obra {
+    fase: trasvase.encargo.Fase
+    total: u64
+    copiado: u64
+    comprobado: u64
+    celdas: Vec<u8>
+    quedan: Vec<u32>
+    huecos: [bool; 8]
+    mensaje: str
+    acabar: bool
+}
+
+fn fase(t: view std.sync.Shared<std.sync.Mutex<Obra>>, f: trasvase.encargo.Fase) { std.sync.Shared.with_mutex(t) { mut x => x.fase = f } }
+
+fn no(m: str) -> trasvase.instantanea.No { trasvase.instantanea.No { motivo: m.clone() } }
+
+fn abrir(ruta: str, acceso: u32, flags: u32) -> u64 needs { trasvase.win.Sys } fails { trasvase.instantanea.No } {
+    let h = trasvase.win.Sys.abrir(std.sys.utf8_to_utf16_nul(ruta), acceso, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, flags, 0)
+    if h == trasvase.win.SIN_HANDLE {
+        let e = trasvase.win.Sys.ultimo_error()
+        fail no("No he podido abrir el disco: ${trasvase.win.explicar(e).lower()}.")
+    }
+    h
+}
+
+fn cerrar(h: u64) needs { trasvase.win.Sys } { if h != 0 && h != trasvase.win.SIN_HANDLE { let _ = trasvase.win.Sys.cerrar(h) } }
+
+fn cerrar_todos(v: Vec<u64>) needs { trasvase.win.Sys } { for h in v { cerrar(h) } }
+
+/// Una orden a un disco o volumen. Devuelve 0 o el error de Windows.
+fn orden(h: u64, codigo: u32, ent: Vec<u8>) -> u32 needs { trasvase.win.Sys } {
+    let sal: Vec<u8> = Vec.filled(32_768, 0)
+    let n: u32 = 0
+    if trasvase.win.Sys.control(h, codigo, ent, ent.len().to_u32(), mut sal, 32_768, mut n, .None) == 0 { trasvase.win.Sys.ultimo_error() } else { 0 }
+}
+
+fn poner_u64(mut b: Vec<u8>, i: u64, x: u64) { for k in 0..8u64 { b[i + k] = ((x >> (k * 8)) & 0xFF).to_u8() } }
+
+/// Lee o escribe en una posición exacta. `mem` y `sol` son memoria de este hilo.
+fn mover(h: u64, escribir: bool, mem: u64, sol: u64, pos: u64, n: u32) -> u32 needs { trasvase.win.Sys } {
+    let hechos: u32 = 0
+    trasvase.mem.poner_u64(sol, 0)
+    trasvase.mem.poner_u64(sol + 8, 0)
+    trasvase.mem.poner_u64(sol + 16, pos)
+    trasvase.mem.poner_u64(sol + 24, 0)
+    let ok = if escribir {
+        trasvase.win.Sys.escribir(trasvase.win.puntero(h), trasvase.win.puntero(mem), n, mut hechos, trasvase.win.puntero(sol))
+    } else {
+        trasvase.win.Sys.leer(trasvase.win.puntero(h), trasvase.win.puntero(mem), n, mut hechos, trasvase.win.puntero(sol))
+    }
+    if ok == 0 { return std.num.max<u32>(trasvase.win.Sys.ultimo_error(), 1) }
+    if hechos != n { 38 } else { 0 }
+}
+
+/// Los tramos de disco que ocupa un archivo: (primer clúster, cuántos).
+fn tramos(ruta: str) -> Vec<(u64, u64)> needs { trasvase.win.Sys } {
+    let v: Vec<(u64, u64)> = []
+    let h = trasvase.win.Sys.abrir(std.sys.utf8_to_utf16_nul(ruta), 0x80, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, trasvase.win.SEMANTICA_COPIA | trasvase.win.SIN_SEGUIR_ENLACE, 0)
+    if h == trasvase.win.SIN_HANDLE { return v }
+    let desde: u64 = 0
+    let sal: Vec<u8> = Vec.filled(65_536, 0)
+    loop {
+        let ent: Vec<u8> = Vec.filled(8, 0)
+        poner_u64(mut ent, 0, desde)
+        let n: u32 = 0
+        let ok = trasvase.win.Sys.control(h, CTL_TRAMOS, ent, 8, mut sal, 65_536, mut n, .None)
+        let e = if ok == 0 { trasvase.win.Sys.ultimo_error() } else { 0 }
+        if e != 0 && e != 234 { break }
+        let cuantos = trasvase.win.u32_en(sal, 0).to_u64()
+        let vcn = trasvase.win.u64_en(sal, 8)
+        for i in 0..cuantos {
+            let sig = trasvase.win.u64_en(sal, 16 + i * 16)
+            let lcn = trasvase.win.u64_en(sal, 24 + i * 16)
+            // Un hueco sin escribir no ocupa disco.
+            if lcn != std.u64.MAX { v.push((lcn, sig - vcn)) }
+            vcn = sig
+        }
+        desde = vcn
+        if e == 0 || cuantos == 0 { break }
+    }
+    cerrar(h)
+    v
+}
+
+/// Archivos que no se copian: la memoria volcada a disco, que Windows rehace solo, y el almacén de
+/// instantáneas, que cambia mientras se lee.
+fn prescindibles(dentro: str) -> Vec<str> needs { trasvase.win.Sys } {
+    let v: Vec<str> = ["${dentro}\\pagefile.sys", "${dentro}\\swapfile.sys", "${dentro}\\hiberfil.sys"]
+    let svi = "${dentro}\\System Volume Information"
+    try {
+        for e in trasvase.arbol.listar(svi)? { if e.nombre.lower().contains("{3808876b-c176-4e48-b7ae-04046e6cc752}") { v.push("${svi}\\${e.nombre}") } }
+    } catch { trasvase.win.Fallo { .. } => () }
+    v
+}
+
+struct Usado { mapa: Vec<u8>, clusteres: u64, por_cluster: u64, sectores: u64, ceros: Vec<(u64, u64)> }
+
+/// Qué clústeres de un volumen NTFS están en uso, quitando los que no hace falta copiar.
+fn usado(h: u64, dentro: str) -> Usado needs { trasvase.win.Sys } fails { trasvase.instantanea.No } {
+    let sal: Vec<u8> = Vec.filled(4096, 0)
+    let n: u32 = 0
+    if trasvase.win.Sys.control(h, CTL_NTFS, [0], 0, mut sal, 4096, mut n, .None) == 0 { fail no("No he podido leer cómo está ocupado el disco.") }
+    let u = Usado { mapa: [], clusteres: trasvase.win.u64_en(sal, 16), por_cluster: trasvase.win.u32_en(sal, 44).to_u64(), sectores: trasvase.win.u64_en(sal, 8), ceros: [] }
+    let bytes = (u.clusteres + 7) / 8
+    u.mapa = Vec.filled(bytes, 0)
+    let b: Vec<u8> = Vec.filled(MEGA + 16, 0)
+    let i: u64 = 0
+    while i < bytes {
+        let ent: Vec<u8> = Vec.filled(8, 0)
+        poner_u64(mut ent, 0, i * 8)
+        let ok = trasvase.win.Sys.control(h, CTL_MAPA, ent, 8, mut b, (MEGA + 16).to_u32(), mut n, .None)
+        if ok == 0 && trasvase.win.Sys.ultimo_error() != 234 || n <= 16 { fail no("No he podido leer cómo está ocupado el disco.") }
+        // Windows puede empezar algo antes de donde se le pide.
+        let base = trasvase.win.u64_en(b, 0) / 8
+        if base > i { fail no("No he podido leer cómo está ocupado el disco.") }
+        let k = 16 + (i - base)
+        if k >= n.to_u64() { fail no("No he podido leer cómo está ocupado el disco.") }
+        while k < n.to_u64() && i < bytes {
+            u.mapa[i] = b[k]
+            i += 1
+            k += 1
+        }
+    }
+    for ruta in prescindibles(dentro) {
+        let v = tramos(ruta)
+        for j in 0..v.len() {
+            let (lcn, cuantos) = v[j]
+            if lcn + cuantos > u.clusteres { continue }
+            for c in lcn..lcn + cuantos { u.mapa[c / 8] = u.mapa[c / 8] & (0xFF - bit(c)) }
+            // El principio se deja a cero: que nadie encuentre ahí una hibernación o una instantánea a medias.
+            if j == 0 { u.ceros.push((lcn, std.num.min<u64>(cuantos, 16))) }
+        }
+    }
+    u
+}
+
+fn bit(c: u64) -> u8 { (1u32 << (c % 8).to_u32()).to_u8() }
+fn usado_en(u: Usado, c: u64) -> bool { u.mapa[c / 8] & bit(c) != 0 }
+
+fn cortar(mut v: Vec<Trozo>, fuente: u32, desde: u64, a: u64, largo: u64) {
+    let i: u64 = 0
+    while i < largo {
+        let n = std.num.min<u64>(TROZO, largo - i)
+        v.push(Trozo { fuente, desde: desde + i, a: a + i, largo: n.to_u32() })
+        i += n
+    }
+}
+
+fn identificador() -> [u8; 16] needs { Virt } {
+    let g: [u8; 16] = [0; 16]
+    let _ = Virt.identificador(mut g)
+    g
+}
+
+/// Permisos para leer lo que Windows guarda sólo para sí. Ya los tiene quien es administrador: sólo hay que encenderlos.
+fn permisos() needs { trasvase.win.Sys, Permiso } {
+    let h: u64 = 0
+    if Permiso.abrir(Permiso.yo(), 0x28, mut h) == 0 { return }
+    for nombre in ["SeBackupPrivilege", "SeRestorePrivilege", "SeManageVolumePrivilege"] {
+        let luid: u64 = 0
+        if Permiso.buscar(.None, std.sys.utf8_to_utf16_nul(nombre), mut luid) == 0 { continue }
+        let b: Vec<u8> = Vec.filled(16, 0)
+        trasvase.win.poner_u32(mut b, 0, 1)
+        trasvase.win.poner_u32(mut b, 4, (luid & 0xFFFF_FFFF).to_u32())
+        trasvase.win.poner_u32(mut b, 8, (luid >> 32).to_u32())
+        trasvase.win.poner_u32(mut b, 12, 2)
+        let _ = Permiso.dar(h, 0, b, 0, .None, .None)
+    }
+    cerrar(h)
+}
+
+// ------------------------------------------------------------ Discos virtuales
+
+/// Formato VHDX con el proveedor de Microsoft: EC984AEC-A0F9-47E9-901F-71415A66345B.
+fn vhdx() -> Vec<u8> { [3, 0, 0, 0, 0xEC, 0x4A, 0x98, 0xEC, 0xF9, 0xA0, 0xE9, 0x47, 0x90, 0x1F, 0x71, 0x41, 0x5A, 0x66, 0x34, 0x5B] }
+
+struct Enchufado { h: u64, numero: u32 }
+
+fn numero_de(h: u64) -> u32 needs { Virt } fails { trasvase.instantanea.No } {
+    let r: Vec<u16> = Vec.filled(260, 0)
+    let n: u32 = 520
+    if Virt.donde(h, mut n, mut r) != 0 { fail no("Windows no dice dónde ha montado la imagen.") }
+    let s = trasvase.win.texto(r)
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9' { i -= 1 }
+    ((try std.num.parse_u64(s[i..s.len()])).ok() ?? 0).to_u32()
+}
+
+fn crear_imagen(ruta: str, total: u64, sector: u32) -> Enchufado needs { trasvase.win.Sys, Virt } fails { trasvase.instantanea.No } {
+    let p: Vec<u8> = Vec.filled(160, 0)
+    trasvase.win.poner_u32(mut p, 0, 2)
+    poner_u64(mut p, 24, (total + MEGA - 1) / MEGA * MEGA)
+    trasvase.win.poner_u32(mut p, 32, 2_097_152)
+    trasvase.win.poner_u32(mut p, 36, sector)
+    trasvase.win.poner_u32(mut p, 40, 4096)
+    let h: u64 = 0
+    let e = Virt.crear(vhdx(), std.sys.utf8_to_utf16_nul(ruta), 0, .None, 0, 0, p, .None, mut h)
+    if e != 0 { fail no("No he podido crear la imagen: ${trasvase.win.explicar(e).lower()}.") }
+    errdefer cerrar(h)
+    let x = Virt.enchufar(h, .None, 2, 0, .None, .None)
+    if x != 0 { fail no("No he podido montar la imagen: ${trasvase.win.explicar(x).lower()}.") }
+    Enchufado { h, numero: numero_de(h)? }
+}
+
+fn abrir_imagen(ruta: str) -> Enchufado needs { trasvase.win.Sys, Virt } fails { trasvase.instantanea.No } {
+    let h: u64 = 0
+    let e = Virt.abrir(vhdx(), std.sys.utf8_to_utf16_nul(ruta), 0x000D_0000, 0, .None, mut h)
+    if e != 0 { fail no("No he podido abrir la imagen: ${trasvase.win.explicar(e).lower()}.") }
+    errdefer cerrar(h)
+    let x = Virt.enchufar(h, .None, 3, 0, .None, .None)
+    if x != 0 { fail no("No he podido montar la imagen: ${trasvase.win.explicar(x).lower()}.") }
+    Enchufado { h, numero: numero_de(h)? }
+}
+
+/// Espera a que Windows monte las particiones de un disco recién aparecido.
+fn montado(numero: u32, cuantas: u64) -> Option<trasvase.fisico.Disco> needs { trasvase.win.Sys, trasvase.fisico.Vol } {
+    for _i in 0..60u64 {
+        if trasvase.fisico.uno(numero) is .Some(d) {
+            let faltan = d.partes.len() != cuantas
+            for p in d.partes { if p.volumen.is_empty() && !(p.clase is .Reservada | .Otra) { faltan = true } }
+            if !faltan { return .Some(d.clone()) }
+        }
+        trasvase.win.Sys.dormir(500)
+    }
+    .None
+}
+
+// ------------------------------------------------------------ La copia
+
+/// Punto de entrada del proceso con permiso. Devuelve 0 si la copia ha quedado bien.
+pub fn servir(nombre: str) -> u8 needs {
+    trasvase.win.Sys, trasvase.fisico.Vol, trasvase.encargo.Hoja, trasvase.instantanea.Vss, trasvase.instantanea.Com, Virt, Permiso, std.tasks.Tasks
+} {
+    let hoja = trasvase.encargo.abrir_hoja(nombre)
+    if hoja == 0 { return 3 }
+    let m = trasvase.copia.Mando.en(hoja)
+    let vacia: Vec<u8> = Vec.filled(trasvase.encargo.CELDAS, 0)
+    let t = std.sync.Shared.new_mutex(Obra { fase: .Preparando, total: 0, copiado: 0, comprobado: 0, celdas: move vacia, quedan: [], huecos: [false; 8], mensaje: "", acabar: false })
+    defer std.sync.Shared.release_mutex(move t)
+    // Que el portátil no se duerma a mitad.
+    let _ = Permiso.despierto(0x8000_0001)
+    let salida: u8 = 0
+    scope {
+        let habla = fork { contar(hoja, m, t) }
+        let r = match trasvase.encargo.leer_pedido(hoja) {
+            .None => Result<(), trasvase.instantanea.No>.Err(no("No he entendido el pedido."))
+            .Some(p) => try trabajar(p, m, t)
+        }
+        std.sync.Shared.with_mutex(t) { mut x =>
+            match r {
+                .Ok(_) => x.fase = .Terminado
+                .Err(e) => {
+                    x.mensaje = e.motivo.clone()
+                    x.fase = if m.cancelado() { .Cancelado } else { .Fallo }
+                    salida = 1
+                }
+            }
+            x.acabar = true
+        }
+        std.tasks.Task.join_ok(move habla)
+    }
+    let _ = Permiso.despierto(0x8000_0000)
+    salida
+}
+
+/// Publica cómo va diez veces por segundo y vigila que la ventana siga ahí.
+fn contar(hoja: u64, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<Obra>>) needs { trasvase.win.Sys } {
+    let antes: u64 = 0
+    let sola: u64 = 0
+    loop {
+        let fin = std.sync.Shared.with_mutex(t) { mut x =>
+            trasvase.encargo.publicar(hoja, x.fase, x.total, x.copiado, x.comprobado, x.celdas, x.mensaje)
+            x.acabar
+        }
+        if fin { break }
+        let l = trasvase.encargo.latido_padre(hoja)
+        sola = if l == antes { sola + 1 } else { 0 }
+        antes = l
+        // Sin ventana nadie puede cancelarlo ni enterarse: se deja.
+        if sola > 600 { m.cancelar() }
+        trasvase.win.Sys.dormir(100)
+    }
+}
+
+fn buscar(numero: u32, huella: str) -> trasvase.fisico.Disco needs { trasvase.win.Sys, trasvase.fisico.Vol } fails { trasvase.instantanea.No } {
+    if trasvase.fisico.uno(numero) is .Some(d) { if d.huella() == huella { return d.clone() } }
+    fail no("Los discos han cambiado desde que los elegiste. Vuelve a elegirlos: no se ha tocado nada.")
+}
+
+fn trabajar(p: trasvase.encargo.Pedido, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<Obra>>) needs {
+    trasvase.win.Sys, trasvase.fisico.Vol, trasvase.instantanea.Vss, trasvase.instantanea.Com, Virt, Permiso, std.tasks.Tasks
+} fails { trasvase.instantanea.No } {
+    permisos()
+    match p.que {
+        .Clonar => {
+            let o = buscar(p.de, p.huella_de)?
+            let d = buscar(p.a, p.huella_a)?
+            pasar(o, d, p.estirar, true, .None, p.solo_virtuales, m, t)?
+        }
+        .Recuperar => {
+            let img = abrir_imagen(p.ruta)?
+            defer cerrar(img.h)
+            let .Some(visto) = trasvase.fisico.uno(img.numero) else { fail no("Windows no ha montado la imagen.") }
+            let .Some(o) = montado(img.numero, visto.partes.len()) else { fail no("Windows no ha podido abrir lo que hay dentro de la imagen.") }
+            let d = buscar(p.a, p.huella_a)?
+            pasar(o, d, p.estirar, false, .None, p.solo_virtuales, m, t)?
+        }
+        .Guardar => {
+            let o = buscar(p.de, p.huella_de)?
+            // La imagen lleva un nombre provisional hasta que está comprobada.
+            let base = if p.ruta.lower().ends_with(".vhdx") { p.ruta[0..p.ruta.len() - 5].clone() } else { p.ruta.clone() }
+            let tmp = "${base}.a-medias.vhdx"
+            let fin = "${base}.vhdx"
+            for r in [tmp.clone(), fin.clone()] { if trasvase.win.Sys.atributos(trasvase.win.ancha(r)) != trasvase.win.ATR_INVALIDO { fail no("Ya existe ${r}. Elige otro nombre.") } }
+            for n in trasvase.fisico.discos_de("\\\\.\\${tmp[0..2]}") { if n == o.numero { fail no("La imagen no se puede guardar en el mismo disco que se copia.") } }
+            let img = crear_imagen(tmp, o.total, o.sector)?
+            let r = try {
+                let .Some(d) = trasvase.fisico.uno(img.numero) else { fail no("Windows no ha montado la imagen.") }
+                if d.bus != trasvase.fisico.BUS_VIRTUAL { fail no("Windows no ha montado la imagen donde esperaba.") }
+                pasar(o, d, false, true, .Some(trasvase.copia.libre_en(tmp)), p.solo_virtuales, m, t)?
+            }
+            cerrar(img.h)
+            if r is .Err(e) {
+                // Sólo se borra lo que acabamos de crear nosotros.
+                quitar(tmp)
+                fail no(e.motivo)
+            }
+            if trasvase.win.Sys.mover(trasvase.win.ancha(tmp), trasvase.win.ancha(fin), 8) == 0 { fail no("La imagen está bien, pero no he podido ponerle su nombre. Está en ${tmp}.") }
+        }
+    }
+}
+
+fn quitar(ruta: str) needs { trasvase.win.Sys } {
+    for _i in 0..20u64 {
+        if trasvase.win.Sys.borrar(trasvase.win.ancha(ruta)) != 0 { return }
+        trasvase.win.Sys.dormir(250)
+    }
+}
+
+/// Copia el disco `o` en el disco `d`. `vivo`: el origen se está usando y hay que congelarlo.
+fn pasar(
+    o: trasvase.fisico.Disco, d: trasvase.fisico.Disco, estirar: bool, vivo: bool, sitio: Option<u64>, solo_virtuales: bool, m: trasvase.copia.Mando
+    t: view std.sync.Shared<std.sync.Mutex<Obra>>,
+) needs {
+    trasvase.win.Sys, trasvase.fisico.Vol, trasvase.instantanea.Vss, trasvase.instantanea.Com, Virt, std.tasks.Tasks
+} fails { trasvase.instantanea.No } {
+    if solo_virtuales && (o.bus != trasvase.fisico.BUS_VIRTUAL || d.bus != trasvase.fisico.BUS_VIRTUAL) { fail no("Las pruebas sólo pueden usar discos virtuales.") }
+    if o.incopiable() is .Some(x) { fail no(x) }
+    if no_sirve(o, d) is .Some(x) { fail no(x) }
+    let .Some(sitios) = reparto(o, d.total, estirar) else { fail no("Las particiones no caben en el destino.") }
+
+    // 1. Congelar. Las particiones de arranque y recuperación casi no cambian: se leen tal cual.
+    fase(t, .Congelando)
+    let helar: Vec<str> = []
+    if vivo { for p in o.partes { if p.clase is .Datos && (p.sistema == "NTFS" || p.sistema == "ReFS") && !p.volumen.is_empty() { helar.push(p.volumen.clone()) } } }
+    let hielo = trasvase.instantanea.congelar(helar, m)?
+    defer trasvase.instantanea.soltar(hielo, m)
+
+    // 2. Apuntar qué hay que copiar.
+    let fuentes: Vec<str> = ["\\\\.\\PhysicalDrive${o.numero}"]
+    let trozos: Vec<Trozo> = []
+    let ceros: Vec<(u64, u64)> = []
+    for i in 0..o.partes.len() {
+        let p = o.partes[i]
+        if p.clase is .Reservada { continue }
+        let ruta = p.volumen.clone()
+        for k in 0..hielo.volumenes.len() { if hielo.volumenes[k] == p.volumen { ruta = hielo.dispositivos[k].clone() } }
+        if p.clase is .Datos && vivo && ruta == p.volumen && !p.volumen.is_empty() { fail no("La unidad ${if p.letra.is_empty() { "sin letra" } else { "${p.letra}:" }} usa ${if p.sistema.is_empty() { "un formato desconocido" } else { p.sistema }}, que no se puede copiar mientras se usa.") }
+        if p.sistema == "NTFS" && !ruta.is_empty() {
+            let h = abrir(ruta, trasvase.win.LEER, 0)?
+            let leido = try usado(h, ruta)
+            cerrar(h)
+            let u = leido?
+            if u.por_cluster == 0 || u.por_cluster % o.sector.to_u64() != 0 { fail no("No entiendo cómo está ocupado el disco.") }
+            let f = fuentes.len().to_u32()
+            fuentes.push(ruta)
+            let c: u64 = 0
+            while c < u.clusteres {
+                // Los ratos vacíos se saltan de ocho en ocho.
+                if c % 8 == 0 && u.mapa[c / 8] == 0 {
+                    c += 8
+                    continue
+                }
+                if !usado_en(u, c) {
+                    c += 1
+                    continue
+                }
+                let z = c + 1
+                while z < u.clusteres && usado_en(u, z) { z += 1 }
+                cortar(mut trozos, f, c * u.por_cluster, sitios[i].a + c * u.por_cluster, (z - c) * u.por_cluster)
+                c = z
+            }
+            for x in u.ceros { ceros.push((sitios[i].a + x.0 * u.por_cluster, x.1 * u.por_cluster)) }
+            // NTFS guarda otra copia de su primer sector en el último de la partición.
+            trozos.push(Trozo { fuente: f, desde: 0, a: sitios[i].a + p.largo - o.sector.to_u64(), largo: o.sector })
+        } else if !ruta.is_empty() && ruta != p.volumen {
+            let f = fuentes.len().to_u32()
+            fuentes.push(ruta)
+            cortar(mut trozos, f, 0, sitios[i].a, p.largo)
+        } else {
+            cortar(mut trozos, 0, p.desde, sitios[i].a, p.largo)
+        }
+    }
+    if m.cancelado() { fail no("Cancelado. No se ha tocado nada.") }
+    preparar_mapa(trozos, t)
+    if sitio is .Some(libre) {
+        let pesa: u64 = 0
+        for x in trozos { pesa += x.largo.to_u64() }
+        // La imagen crece por bloques de 2 MB: se cuenta algo más de lo justo y se deja un giga libre.
+        let hace_falta = pesa + pesa / 20 + 1_073_741_824
+        if hace_falta > libre { fail no("La imagen no cabe: hacen falta unos ${trasvase.texto.peso(hace_falta)} y quedan ${trasvase.texto.peso(libre)}. No se ha tocado nada.") }
+    }
+
+    // 3. A partir de aquí se borra el destino.
+    fase(t, .Preparando)
+    let dest = "\\\\.\\PhysicalDrive${d.numero}"
+    vaciar(d, dest)?
+    let a_medias = "El disco de destino se ha quedado vacío; el de origen está intacto."
+
+    // 4. Copiar, y después releer los dos lados.
+    fase(t, .Copiando)
+    pasada(false, trozos, fuentes, dest, sitio is .Some(_), m, t) catch { trasvase.instantanea.No { motivo } => fail no("${motivo} ${a_medias}") }
+    poner_ceros(dest, ceros)?
+    preparar_mapa(trozos, t)
+    fase(t, .Comprobando)
+    pasada(true, trozos, fuentes, dest, sitio is .Some(_), m, t) catch { trasvase.instantanea.No { motivo } => fail no("${motivo} ${a_medias}") }
+
+    // 5. Ahora sí: el reparto, con identificadores nuevos para que puedan convivir los dos discos.
+    fase(t, .Rematando)
+    let cambios: Vec<trasvase.arranque.Cambio> = [trasvase.arranque.Cambio { de: o.id, a: identificador() }]
+    for p in o.partes { cambios.push(trasvase.arranque.Cambio { de: p.id, a: identificador() }) }
+    escribir_reparto(dest, o, sitios, cambios)?
+    let .Some(nuevo) = montado(d.numero, o.partes.len()) else { fail no("Los datos están copiados y comprobados, pero Windows no monta el disco nuevo. Desconéctalo y vuelve a conectarlo.") }
+    rematar(o, nuevo, sitios, cambios)?
+}
+
+/// Cierra los volúmenes del destino y le quita el reparto. Si algo lo está usando, no se toca.
+fn vaciar(d: trasvase.fisico.Disco, dest: str) needs { trasvase.win.Sys, trasvase.fisico.Vol } fails { trasvase.instantanea.No } {
+    let cogidos: Vec<u64> = []
+    defer cerrar_todos(cogidos)
+    for p in d.partes {
+        if p.volumen.is_empty() { continue }
+        let h = abrir(p.volumen, trasvase.win.LEER | trasvase.win.ESCRIBIR, 0)?
+        cogidos.push(h)
+        let e = orden(h, CTL_BLOQUEAR, [0])
+        let veces: u64 = 0
+        while e != 0 && veces < 20 {
+            trasvase.win.Sys.dormir(250)
+            e = orden(h, CTL_BLOQUEAR, [0])
+            veces += 1
+        }
+        if e != 0 { fail no("Hay algo abierto en ${if p.letra.is_empty() { "el disco de destino" } else { "${p.letra}:" }}. Ciérralo y prueba otra vez: no se ha borrado nada.") }
+    }
+    // Todos están cogidos: ninguno se está usando. Ahora se sueltan de Windows.
+    for h in cogidos { let _ = orden(h, CTL_DESMONTAR, [0]) }
+    let h = abrir(dest, trasvase.win.LEER | trasvase.win.ESCRIBIR, trasvase.win.SIN_CACHE)?
+    defer cerrar(h)
+    if !d.partes.is_empty() || d.gpt {
+        let e = orden(h, CTL_BORRAR_REPARTO, [0])
+        if e != 0 { fail no("Windows no deja vaciar el disco de destino: ${trasvase.win.explicar(e).lower()}.") }
+    }
+    let mem = trasvase.mem.pedir(MEGA + 4096)
+    if mem == 0 { fail no("No queda memoria.") }
+    defer trasvase.mem.soltar(mem)
+    for pos in [0u64, d.total - MEGA] {
+        let e = mover(h, true, mem + 4096, mem, pos, MEGA.to_u32())
+        if e != 0 { fail no("No se puede escribir en el disco de destino: ${trasvase.win.explicar(e).lower()}.") }
+    }
+    let _ = orden(h, CTL_ACTUALIZAR, [0])
+    if trasvase.fisico.uno(d.numero) is .Some(x) { if !x.partes.is_empty() { fail no("El disco de destino no se ha dejado vaciar.") } }
+}
+
+/// Cada celda del mapa es una milésima parte de los trozos.
+fn preparar_mapa(trozos: Vec<Trozo>, t: view std.sync.Shared<std.sync.Mutex<Obra>>) {
+    let n = trozos.len()
+    let total: u64 = 0
+    let quedan: Vec<u32> = Vec.filled(trasvase.encargo.CELDAS, 0)
+    for i in 0..n {
+        total += trozos[i].largo.to_u64()
+        quedan[celda(i, n)] += 1
+    }
+    std.sync.Shared.with_mutex(t) { mut x =>
+        x.total = total
+        x.quedan = quedan.clone()
+        if x.celdas[0] == 0 { x.celdas = Vec.filled(trasvase.encargo.CELDAS, trasvase.copia.PENDIENTE) }
+    }
+}
+
+fn celda(i: u64, n: u64) -> u64 { i * trasvase.encargo.CELDAS / std.num.max<u64>(n, 1) }
+
+/// Con menos trozos que celdas, cada trozo pinta todas las suyas.
+fn pintar(mut o: Obra, i: u64, n: u64, e: u8) {
+    let c = celda(i, n)
+    let hasta = std.num.max<u64>(celda(i + 1, n), c + 1)
+    for k in c..hasta { if o.celdas[k] != trasvase.copia.FALLIDO { o.celdas[k] = e } }
+}
+
+fn pasada(
+    comprobar: bool, trozos: Vec<Trozo>, fuentes: Vec<str>, dest: str, imagen: bool, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<Obra>>,
+) needs { trasvase.win.Sys, std.tasks.Tasks } fails { trasvase.instantanea.No } {
+    // Cada hilo con sus propias llaves de los discos y su memoria: así no se esperan unos a otros.
+    let llaves: Vec<u64> = []
+    let mem = trasvase.mem.pedir(HILOS * (4096 + TROZO * 2) + TROZO)
+    if mem == 0 { fail no("No queda memoria.") }
+    defer trasvase.mem.soltar(mem)
+    defer cerrar_todos(llaves)
+    let por = fuentes.len() + 1
+    for _k in 0..HILOS {
+        for f in fuentes {
+            let h = abrir(f, trasvase.win.LEER, trasvase.win.SIN_CACHE)?
+            llaves.push(h)
+            let _ = orden(h, CTL_SIN_LIMITE, [0])
+        }
+        llaves.push(abrir(dest, trasvase.win.LEER | trasvase.win.ESCRIBIR, trasvase.win.SIN_CACHE)?)
+    }
+    let n = trozos.len()
+    std.tasks.for_n_unordered(n, HILOS) { i =>
+        m.esperar()
+        let sigue = !m.cancelado() && std.sync.Shared.with_mutex(t) { mut x => x.mensaje.is_empty() }
+        if sigue {
+            let c = celda(i, n)
+            let k = std.sync.Shared.with_mutex(t) { mut x =>
+                pintar(mut x, i, n, if comprobar { trasvase.copia.COMPROBANDO } else { trasvase.copia.COPIANDO })
+                for q in 0..HILOS { if !x.huecos[q] { x.huecos[q] = true; break q } } else { 0 }
+            }
+            let base = mem + k * (4096 + TROZO * 2)
+            let x = trozos[i]
+            let (codigo, de_origen) = tratar(comprobar, x, llaves[k * por + x.fuente.to_u64()], llaves[k * por + por - 1], base, mem + HILOS * (4096 + TROZO * 2), imagen)
+            std.sync.Shared.with_mutex(t) { mut o =>
+                o.huecos[k] = false
+                if codigo == 0 {
+                    if comprobar { o.comprobado += x.largo.to_u64() } else { o.copiado += x.largo.to_u64() }
+                    o.quedan[c] -= 1
+                    if o.quedan[c] == 0 { pintar(mut o, i, n, if comprobar { trasvase.copia.IDENTICO } else { trasvase.copia.COPIADO }) }
+                } else {
+                    pintar(mut o, i, n, trasvase.copia.FALLIDO)
+                    if o.mensaje.is_empty() {
+                        o.mensaje = if codigo == DISTINTO { "El disco de destino no devuelve lo que se le escribe: está estropeado." }
+                            else if de_origen { "No se ha podido leer una parte del disco de origen (${trasvase.win.explicar(codigo).lower()})." }
+                            else { "No se ha podido usar una parte del disco de destino (${trasvase.win.explicar(codigo).lower()})." }
+                    }
+                }
+            }
+        }
+    }
+    if m.cancelado() { fail no("Cancelado.") }
+    let malo = std.sync.Shared.with_mutex(t) { mut x => x.mensaje.clone() }
+    if !malo.is_empty() { fail no(malo) }
+    // Que lo escrito llegue al disco antes de releerlo o de darlo por bueno.
+    if trasvase.win.Sys.vaciar(llaves[por - 1]) == 0 { fail no("El disco de destino no ha confirmado lo escrito.") }
+}
+
+priv const DISTINTO: u32 = 9002
+
+/// Copia o comprueba un trozo. Devuelve el error, si lo hay, y si es del origen.
+fn tratar(comprobar: bool, x: Trozo, de: u64, a: u64, base: u64, cero: u64, imagen: bool) -> (u32, bool) needs { trasvase.win.Sys } {
+    let uno = base + 4096
+    let dos = uno + TROZO
+    let n = x.largo.to_u64()
+    // Una partición sin congelar puede cambiar entre la copia y la relectura: se repite hasta tres veces.
+    for vuelta in 0..4u64 {
+        let e = mover(de, false, uno, base, x.desde, x.largo)
+        if e != 0 { return (e, true) }
+        if !comprobar || vuelta > 0 {
+            // En una imagen recién creada lo que no se escribe ya vale cero, y así ocupa menos.
+            if !(imagen && !comprobar && trasvase.win.Sys.iguales(trasvase.win.puntero(uno), trasvase.win.puntero(cero), n) == n) {
+                let w = mover(a, true, uno, base, x.a, x.largo)
+                if w != 0 { return (w, false) }
+            }
+            if !comprobar { return (0, false) }
+        }
+        let r = mover(a, false, dos, base, x.a, x.largo)
+        if r != 0 { return (r, false) }
+        if trasvase.win.Sys.iguales(trasvase.win.puntero(uno), trasvase.win.puntero(dos), n) == n { return (0, false) }
+    }
+    (DISTINTO, false)
+}
+
+fn poner_ceros(dest: str, ceros: Vec<(u64, u64)>) needs { trasvase.win.Sys } fails { trasvase.instantanea.No } {
+    if ceros.is_empty() { return }
+    let h = abrir(dest, trasvase.win.LEER | trasvase.win.ESCRIBIR, trasvase.win.SIN_CACHE)?
+    defer cerrar(h)
+    let mem = trasvase.mem.pedir(TROZO + 4096)
+    if mem == 0 { fail no("No queda memoria.") }
+    defer trasvase.mem.soltar(mem)
+    for z in ceros {
+        let e = mover(h, true, mem + 4096, mem, z.0, std.num.min<u64>(z.1, TROZO).to_u32())
+        if e != 0 { fail no("No se puede escribir en el disco de destino: ${trasvase.win.explicar(e).lower()}.") }
+    }
+}
+
+fn escribir_reparto(dest: str, o: trasvase.fisico.Disco, sitios: Vec<Sitio>, cambios: Vec<trasvase.arranque.Cambio>) needs { trasvase.win.Sys } fails { trasvase.instantanea.No } {
+    let h = abrir(dest, trasvase.win.LEER | trasvase.win.ESCRIBIR, 0)?
+    defer cerrar(h)
+    let c: Vec<u8> = Vec.filled(24, 0)
+    trasvase.win.poner_u32(mut c, 0, 1)
+    for k in 0..16u64 { c[4 + k] = cambios[0].a[k] }
+    trasvase.win.poner_u32(mut c, 20, 128)
+    let e = orden(h, CTL_CREAR_DISCO, c)
+    if e != 0 { fail no("Windows no ha aceptado el reparto nuevo: ${trasvase.win.explicar(e).lower()}.") }
+    let n = o.partes.len()
+    let b: Vec<u8> = Vec.filled(48 + n * 144, 0)
+    trasvase.win.poner_u32(mut b, 0, 1)
+    trasvase.win.poner_u32(mut b, 4, n.to_u32())
+    for k in 0..16u64 { b[8 + k] = cambios[0].a[k] }
+    trasvase.win.poner_u32(mut b, 40, 128)
+    for i in 0..n {
+        let q = 48 + i * 144
+        let p = o.partes[i]
+        trasvase.win.poner_u32(mut b, q, 1)
+        poner_u64(mut b, q + 8, sitios[i].a)
+        poner_u64(mut b, q + 16, sitios[i].nuevo)
+        trasvase.win.poner_u32(mut b, q + 24, (i + 1).to_u32())
+        b[q + 28] = 1
+        for k in 0..16u64 {
+            b[q + 32 + k] = p.tipo[k]
+            b[q + 48 + k] = cambios[i + 1].a[k]
+        }
+        for k in 0..80u64 { b[q + 64 + k] = p.cola[k] }
+    }
+    let r = orden(h, CTL_PONER_REPARTO, b)
+    if r != 0 { fail no("Windows no ha aceptado el reparto nuevo: ${trasvase.win.explicar(r).lower()}.") }
+    let _ = orden(h, CTL_ACTUALIZAR, [0])
+}
+
+/// Con el disco nuevo ya montado: estira la partición, corrige el arranque y lo deja todo escrito.
+fn rematar(o: trasvase.fisico.Disco, d: trasvase.fisico.Disco, sitios: Vec<Sitio>, cambios: Vec<trasvase.arranque.Cambio>) needs {
+    trasvase.win.Sys, trasvase.fisico.Vol
+} fails { trasvase.instantanea.No } {
+    let pero = "Los datos están copiados y comprobados, pero"
+    let distancias: Vec<(u64, u64)> = []
+    for s in sitios { distancias.push((s.desde, s.a)) }
+    let hay_windows = false
+    for i in 0..d.partes.len() {
+        let p = d.partes[i]
+        if p.volumen.is_empty() { continue }
+        if sitios[i].nuevo > sitios[i].largo {
+            let h = abrir(p.volumen, trasvase.win.LEER | trasvase.win.ESCRIBIR, 0)?
+            let b: Vec<u8> = Vec.filled(8, 0)
+            poner_u64(mut b, 0, sitios[i].nuevo / o.sector.to_u64())
+            let e = orden(h, CTL_CRECER, b)
+            cerrar(h)
+            if e != 0 { fail no("${pero} la partición no ha crecido hasta llenar el disco: ${trasvase.win.explicar(e).lower()}.") }
+        }
+        let sis = "${p.volumen}\\Windows\\System32\\config\\SYSTEM"
+        if trasvase.win.Sys.atributos(trasvase.win.ancha(sis)) != trasvase.win.ATR_INVALIDO {
+            hay_windows = true
+            let _ = trasvase.arranque.en_registro(sis, cambios) catch {
+                trasvase.win.Fallo { codigo, ruta } => fail no("${pero} no he podido corregir sus letras de unidad (${codigo}, ${ruta}).")
+            }
+            let xml = "${p.volumen}\\Windows\\System32\\Recovery\\ReAgent.xml"
+            corregir_xml(xml, cambios[0], distancias)
+        }
+    }
+    let arranques: u64 = 0
+    for p in d.partes {
+        let bcd = "${p.volumen}\\EFI\\Microsoft\\Boot\\BCD"
+        if p.clase is .Efi && !p.volumen.is_empty() && trasvase.win.Sys.atributos(trasvase.win.ancha(bcd)) != trasvase.win.ATR_INVALIDO {
+            arranques += trasvase.arranque.en_registro(bcd, cambios) catch {
+                trasvase.win.Fallo { codigo, ruta } => fail no("${pero} no he podido corregir su arranque (${codigo}, ${ruta}).")
+            }
+        }
+    }
+    if hay_windows && arranques == 0 { fail no("${pero} no he encontrado su menú de arranque: no arrancaría.") }
+    for p in d.partes {
+        if p.volumen.is_empty() { continue }
+        let h = trasvase.win.Sys.abrir(std.sys.utf8_to_utf16_nul(p.volumen), trasvase.win.LEER | trasvase.win.ESCRIBIR, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, 0, 0)
+        if h == trasvase.win.SIN_HANDLE { continue }
+        if trasvase.win.Sys.vaciar(h) == 0 { let _ = trasvase.win.Sys.ultimo_error() }
+        cerrar(h)
+    }
+}
+
+/// La recuperación no es imprescindible para arrancar: si no se puede corregir, se deja como está.
+fn corregir_xml(ruta: str, disco: trasvase.arranque.Cambio, distancias: Vec<(u64, u64)>) needs { trasvase.win.Sys } {
+    let b = trasvase.arranque.leer_archivo(ruta) catch { trasvase.win.Fallo { .. } => return }
+    let s = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => return }
+    if s.is_empty() { return }
+    let nuevo = trasvase.arranque.recuperacion(s, disco, distancias)
+    if nuevo != s { trasvase.arranque.escribir_archivo(ruta, std.bytes.of_str(nuevo)) catch { trasvase.win.Fallo { .. } => () } }
+}

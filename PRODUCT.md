@@ -30,7 +30,8 @@ Copias de cientos de miles de archivos que duran minutos u horas. Archivos en us
 - Trasvasar: copiar con pausa, reanudación y comprobación.
 - Mudar: copiar, comprobar, enlazar la ruta antigua y poder volver atrás.
 - Nunca borra el original sin haber comprobado antes la copia.
-- No formatea ni reparte discos.
+- Clonar un disco entero a otro disco o a un archivo, con Windows encendido, y recuperarlo.
+- Fuera de clonar, no formatea ni reparte discos.
 - Blood está en fase muy temprana y su versión para Windows es experimental.
 
 ## Brand Commitments

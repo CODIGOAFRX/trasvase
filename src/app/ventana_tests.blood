@@ -18,6 +18,12 @@ fn mudanza(s: trasvase.mudanza.Situacion, i: u64) -> trasvase.taller.Fila {
     trasvase.taller.Fila { m: trasvase.mudanza.Mudanza { origen: "C:\\${largo()}${i}", destino: "D:\\x${i}", bytes: if i == 0 { 0 } else { std.u64.MAX / 4 }, archivos: 0, fecha: 0, devuelta: false }, situacion: s }
 }
 
+fn fisico(numero: u32, total: u64, de_sistema: bool) -> trasvase.fisico.Disco {
+    let nada: [u8; 16] = [numero.to_u8(); 16]
+    let p = trasvase.fisico.Parte { desde: 1_048_576, largo: 400_000_000_000, tipo: nada, id: nada, cola: [], clase: .Datos, volumen: "x", letra: "E", etiqueta: largo(), sistema: "NTFS", usado: 300_000_000_000 }
+    trasvase.fisico.Disco { numero, modelo: largo(), serie: "", bus: 7, total, sector: 512, legible: true, gpt: true, id: nada, partes: if de_sistema { [p] } else { [] }, de_sistema }
+}
+
 fn fea() -> App {
     let s = App { usuario: "C:\\Users\\x" }
     s.volumenes = [volumen("C", 1000, 0), volumen("D", std.u64.MAX, 5), volumen("G", 0, 0), volumen("X", 100, 100)]
@@ -38,6 +44,7 @@ fn fea() -> App {
     s.mu_de = "C:\\${largo()}"
     s.mu_a = "D:\\x"
     s.guardados = [Guardado { ruta: "C:\\${largo()}".trim(), pesos: [trasvase.arbol.Peso { nombre: "x", bytes: std.u64.MAX / 2, archivos: 1, carpeta: true, enlace: false, cerrada: false }] }]
+    s.fisicos = [fisico(1, 500_000_000_000, true), fisico(2, std.u64.MAX, false), fisico(3, 0, false)]
     s.foto.fase = .Trabajando
     s.foto.celdas = [0, 1, 2, 3, 4, 5, 6, 7]
     s.foto.n_problemas = 5000
@@ -52,9 +59,9 @@ fn pinta(s: App, w: f32, h: f32) {
     let _ = e.step_with(s, mut sh, ui.OutlineText {}, dibujar)
 }
 
-test "las cinco pantallas aguantan datos feos en varios tamaños" {
+test "todas las pantallas aguantan datos feos en varios tamaños" {
     let s = fea()
-    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas] {
+    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas, Pagina.Clonar, Pagina.Version] {
         s.pagina = p
         s.foto_de = p
         pinta(s, 1120.0, 640.0)
@@ -63,9 +70,9 @@ test "las cinco pantallas aguantan datos feos en varios tamaños" {
     }
 }
 
-test "las cinco pantallas aguantan no tener nada" {
+test "todas las pantallas aguantan no tener nada" {
     let s = App {}
-    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas] {
+    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas, Pagina.Clonar, Pagina.Version] {
         s.pagina = p
         pinta(s, 1120.0, 640.0)
     }
@@ -114,7 +121,7 @@ test "un archivo que falta entre mil se ve en el mapa" {
     assert rojas == 1
 }
 
-fn pulsa(mut s: App, msg: Msg) needs { trasvase.win.Sys } {
+fn pulsa(mut s: App, msg: Msg) needs { trasvase.win.Sys, trasvase.encargo.Hoja } {
     let b = std.sync.Shared.new_mutex(trasvase.taller.Buzon {})
     let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
     let c = ui.Cmds.new<Msg>()
@@ -124,7 +131,7 @@ fn pulsa(mut s: App, msg: Msg) needs { trasvase.win.Sys } {
 }
 
 test "forzar el borrado sólo vale para la carpeta que se comprobó" {
-    provide { trasvase.win.Sys } {
+    provide { trasvase.win.Sys, trasvase.encargo.Hoja } {
         let s = App { forzable: "C:\\a", forzable_n: 9 }
         let otra = trasvase.mudanza.Mudanza { origen: "C:\\b", destino: "D:\\b", bytes: 1, archivos: 1, fecha: 0, devuelta: false }
         pulsa(mut s, .Liberar { m: otra.clone(), forzar: true })
@@ -133,7 +140,7 @@ test "forzar el borrado sólo vale para la carpeta que se comprobó" {
 }
 
 test "arreglar usa las carpetas comparadas aunque se giren los campos" {
-    provide { trasvase.win.Sys } {
+    provide { trasvase.win.Sys, trasvase.encargo.Hoja } {
         let s = App { de: "C:\\a", a: "D:\\a" }
         s.foto.de = "C:\\a"
         s.foto.a = "D:\\a"
@@ -141,5 +148,97 @@ test "arreglar usa las carpetas comparadas aunque se giren los campos" {
         assert s.de == "D:\\a"
         pulsa(mut s, .Arreglar { reemplazar: true })
         assert s.moviendo == .Some(trasvase.taller.Orden.Copiar { de: "C:\\a", a: "D:\\a", reemplazar: true })
+    }
+}
+
+test "la pantalla de clonar aguanta cada modo, cada fase y la confirmación" {
+    let s = fea()
+    s.pagina = .Clonar
+    s.selector = .Some(.Img)
+    s.sel_archivos = [largo()]
+    s.clon_de = s.fisicos[0].huella()
+    s.clon_a = s.fisicos[1].huella()
+    s.clon_img = largo()
+    for q in [trasvase.encargo.Que.Clonar, trasvase.encargo.Que.Guardar, trasvase.encargo.Que.Recuperar] {
+        s.clon_que = q
+        for seguro in [false, true] {
+            s.clon_seguro = seguro
+            pinta(s, 1120.0, 640.0)
+            pinta(s, 2560.0, 1440.0)
+        }
+    }
+    s.disco.celdas = Vec.filled(1000, 2)
+    s.disco.total = 9
+    for f in [trasvase.encargo.Fase.Esperando, trasvase.encargo.Fase.Copiando, trasvase.encargo.Fase.Rematando, trasvase.encargo.Fase.Terminado, trasvase.encargo.Fase.Fallo] {
+        s.disco.fase = f
+        pinta(s, 1120.0, 640.0)
+    }
+}
+
+test "no se borra un disco sin elegirlo y confirmarlo" {
+    provide { trasvase.win.Sys, trasvase.encargo.Hoja } {
+        let s = App { pagina: .Clonar }
+        s.fisicos = [fisico(1, 500_000_000_000, true), fisico(2, 1_000_000_000_000, false)]
+        s.clon_de = s.fisicos[0].huella()
+        // Sin destino no hay nada que hacer, ni aunque se confirme.
+        pulsa(mut s, .ClonPedir)
+        pulsa(mut s, .ClonHacer)
+        assert !s.clon_seguro && s.moviendo is .None
+        // El disco de Windows no se puede elegir como destino.
+        pulsa(mut s, .ClonA { huella: s.fisicos[0].huella() })
+        pulsa(mut s, .ClonPedir)
+        assert !s.clon_seguro
+        // Con destino, el primer botón sólo pregunta.
+        pulsa(mut s, .ClonA { huella: s.fisicos[1].huella() })
+        pulsa(mut s, .ClonHacer)
+        assert s.moviendo is .None
+        pulsa(mut s, .ClonPedir)
+        assert s.clon_seguro && s.moviendo is .None
+        // Cambiar de idea quita la confirmación.
+        pulsa(mut s, .ClonA { huella: s.fisicos[1].huella() })
+        assert !s.clon_seguro
+        pulsa(mut s, .ClonPedir)
+        // Si el disco se desenchufa, tampoco.
+        let habia = s.fisicos.clone()
+        s.fisicos = [habia[0].clone()]
+        pulsa(mut s, .ClonHacer)
+        assert s.moviendo is .None
+        s.fisicos = habia.clone()
+        pulsa(mut s, .ClonHacer)
+        let .Some(.Disco { p }) = s.moviendo.clone() else { assert false; return }
+        assert p.de == 1 && p.a == 2 && p.huella_a == habia[1].huella() && !p.solo_virtuales
+    }
+}
+
+test "clonar no dice 100 % hasta que está rematado" {
+    let f = FotoDisco { fase: .Rematando, total: 10, copiado: 10, comprobado: 10 }
+    assert f.tanto() == 99
+    f.fase = .Terminado
+    assert f.tanto() == 100
+    assert trasvase.texto.fecha(1_798_711_530) == "2026-12-31"
+    assert trasvase.texto.fecha(951_782_400) == "2000-02-29"
+}
+
+test "la pantalla de actualizaciones aguanta cada estado y nunca actualiza a mitad de un trabajo" {
+    let p = trasvase.version.Publicada { numero: largo(), notas: "## ${largo()}\r\n- **a**\n\n${largo()}\n- b", tam: 3, huella: "", url: "" }
+    let s = fea()
+    for pagina in [Pagina.Version, Pagina.Discos] {
+        s.pagina = pagina
+        for e in [trasvase.version.Estado.Nada, .Buscando, .AlDia, .Hay { p: p.clone() }, .Bajando { p: p.clone(), hechos: 9 }, .Lista { p: p.clone(), ruta: "x" }, .Fallo { motivo: largo() }] {
+            s.version = e.clone()
+            pinta(s, 1120.0, 640.0)
+            pinta(s, 300.0, 200.0)
+        }
+    }
+    provide { trasvase.win.Sys, trasvase.encargo.Hoja } {
+        let q = App { version: .Hay { p: p.clone() } }
+        q.moviendo = .Some(trasvase.taller.Orden.Copiar { de: "C:\\a", a: "D:\\a", reemplazar: false })
+        pulsa(mut q, .Actualizar)
+        assert !q.instalar
+        q.moviendo = .None
+        pulsa(mut q, .Actualizar)
+        assert q.instalar
+        pulsa(mut q, .LuegoVersion)
+        assert q.version_luego == p.numero
     }
 }

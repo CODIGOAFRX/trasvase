@@ -31,6 +31,9 @@ Nunca se llama «idéntico» a algo que no se ha leído entero.
 - `carril`, `tira` y `puntos` para tamaños y discos. `ruta` y `selector` para carpetas.
 - Confirmar un borrado va dentro de su fila, no en una ventana aparte, y dice qué se borra y si tiene vuelta.
 
+- `ficha` (en `clonar.blood`): un disco que se elige. Si no se puede, dice por qué y no responde.
+- Clonar nunca trae el destino elegido. El botón rojo nombra el disco y lo que se pierde.
+
 ## Movimiento
 
 Tiempos de transitions.dev pasados a muelles sin rebote: pestañas y entradas 250 ms, botones 200 ms, barras 400 ms.

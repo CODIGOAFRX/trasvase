@@ -1,7 +1,7 @@
 /// Trasvase: discos, espacio, copias comprobadas y mudanzas de carpetas sin romper rutas.
 Package {
     name: "trasvase"
-    version: "1.0.0"
+    version: "1.1.0"
     toolchain: "0.0.28"
     src: "src"
     entry: "trasvase.ventana.main"
@@ -19,10 +19,14 @@ Package {
             "GetDiskFreeSpaceExW", "CreateFileW", "DeviceIoControl", "FindFirstFileExW", "FindNextFileW",
             "FindClose", "CreateDirectoryW", "RemoveDirectoryW", "DeleteFileW", "MoveFileExW",
             "SetFileAttributesW", "GetFileAttributesW", "CopyFileExW", "VirtualAlloc", "VirtualFree",
-            "ReadFile", "WriteFile", "SetFilePointerEx", "FlushFileBuffers", "GetFileSizeEx", "SetFileTime",
+            "ReadFile", "WriteFile", "SetFilePointerEx", "FlushFileBuffers", "SetEndOfFile", "GetFileSizeEx", "SetFileTime",
             "RtlCompareMemory", "memcpy", "Sleep", "GetFileAttributesExW", "QueryPerformanceCounter",
             "trasvase_avance", "open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "SystemParametersInfoW", "ShellExecuteW",
+            "FindFirstVolumeW", "FindNextVolumeW", "FindVolumeClose", "GetVolumePathNamesForVolumeNameW", "GetWindowsDirectoryW", "RegGetValueW",
+            "CreateVssBackupComponentsInternal", "CoInitializeEx", "CoInitializeSecurity", "@indirect", "CreateVirtualDisk", "OpenVirtualDisk",
+            "AttachVirtualDisk", "GetVirtualDiskPhysicalPath", "CoCreateGuid", "OpenProcessToken", "GetCurrentProcess", "LookupPrivilegeValueW",
+            "AdjustTokenPrivileges", "SetThreadExecutionState", "CreateFileMappingW", "OpenFileMappingW", "MapViewOfFile", "WinHttp*", "BCryptHash", "GetModuleFileNameW",
         ]
-        windows: Link { libs: ["user32", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        windows: Link { libs: ["user32", "shell32", "advapi32", "ole32", "vssapi", "virtdisk", "winhttp", "bcrypt"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
 }

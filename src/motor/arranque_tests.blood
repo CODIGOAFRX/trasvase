@@ -1,0 +1,54 @@
+namespace trasvase.arranque
+
+/// Un registro mínimo a medias (un bloque) y su diario con un apunte que cambia el bloque.
+fn a_medias(roto: bool) -> (Vec<u8>, Vec<u8>) {
+    let p: Vec<u8> = Vec.filled(8192, 0)
+    trasvase.win.poner_u32(mut p, 0, 0x6667_6572)
+    trasvase.win.poner_u32(mut p, 4, 8)
+    trasvase.win.poner_u32(mut p, 8, 7)
+    trasvase.win.poner_u32(mut p, 40, 4096)
+    let l: Vec<u8> = Vec.filled(512 + 4608, 0)
+    for i in 0..512u64 { l[i] = p[i] }
+    trasvase.win.poner_u32(mut l, 4, 7)
+    let c = cabecera(p)
+    trasvase.win.poner_u32(mut p, 508, c)
+    let d = cabecera(l)
+    trasvase.win.poner_u32(mut l, 508, d)
+    let o: u64 = 512
+    trasvase.win.poner_u32(mut l, o, 0x454C_7648)
+    trasvase.win.poner_u32(mut l, o + 4, 4608)
+    trasvase.win.poner_u32(mut l, o + 12, 7)
+    trasvase.win.poner_u32(mut l, o + 16, 4096)
+    trasvase.win.poner_u32(mut l, o + 20, 1)
+    trasvase.win.poner_u32(mut l, o + 44, 4096)
+    for i in 0..16u64 { l[o + 48 + 100 + i] = 0x11 }
+    for (sitio, a, b) in [(o + 24, o + 40, o + 4608), (o + 32, o, o + 32)] {
+        let h = marvin(l, a, b)
+        trasvase.win.poner_u32(mut l, sitio, (h & 0xFFFF_FFFF).to_u32())
+        trasvase.win.poner_u32(mut l, sitio + 4, (h >> 32).to_u32())
+    }
+    if roto { l[o + 300] = 9 }
+    (p, l)
+}
+
+test "lo que está en el diario del registro no se pierde ni deshace el cambio" {
+    let (p, l) = a_medias(false)
+    let nada: Vec<u8> = []
+    assert juntar(mut p, nada, l)
+    assert p[4096 + 100] == 0x11 && p[4096 + 115] == 0x11
+    assert trasvase.win.u32_en(p, 4) == 8 && trasvase.win.u32_en(p, 8) == 8
+    assert es_registro(p, 4096)
+    let viejo: [u8; 16] = [0x11; 16]
+    let nuevo: [u8; 16] = [0x22; 16]
+    assert cambiar(mut p, [Cambio { de: viejo, a: nuevo }]) == 1
+    assert p[4096 + 100] == 0x22
+}
+
+test "un diario estropeado no se aplica" {
+    let (p, l) = a_medias(true)
+    let nada: Vec<u8> = []
+    assert !juntar(mut p, l, nada)
+    assert p[4096 + 100] == 0
+    let basura: Vec<u8> = Vec.filled(5000, 7)
+    assert !juntar(mut basura, nada, nada)
+}

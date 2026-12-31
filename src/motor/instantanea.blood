@@ -1,0 +1,123 @@
+/// Instantáneas de Windows: congelan un volumen en un momento para copiarlo mientras se sigue usando.
+/// La instantánea es de este proceso: si se cierra o se corta, Windows la borra solo.
+namespace trasvase.instantanea
+
+pub shareable extern service Vss {
+    fn crear(mut p: u64) -> u32 = "CreateVssBackupComponentsInternal";
+    fn com(r: Option<trasvase.win.Puntero>, modo: u32) -> u32 = "CoInitializeEx";
+    fn com_seguridad(
+        sd: Option<trasvase.win.Puntero>, n: i32, servicios: Option<trasvase.win.Puntero>, r1: Option<trasvase.win.Puntero>, autn: u32, imp: u32
+        lista: Option<trasvase.win.Puntero>, cap: u32, r2: Option<trasvase.win.Puntero>,
+    ) -> u32 = "CoInitializeSecurity";
+}
+
+/// Llamadas a los objetos de Windows por su posición en la tabla (vsbackup.h y vss.h del SDK).
+pub shareable extern service Com {
+    @indirect fn sola(fp: u64, yo: u64) -> u32;
+    @indirect fn con_puntero(fp: u64, yo: u64, x: u64) -> u32;
+    @indirect fn con_numero(fp: u64, yo: u64, n: i32) -> u32;
+    @indirect fn estado(fp: u64, yo: u64, comp: bool, arranque: bool, tipo: u32, parcial: bool) -> u32;
+    @indirect fn anadir(fp: u64, yo: u64, @ptr volumen: [u16], proveedor: u64, id: u64) -> u32;
+    @indirect fn da_objeto(fp: u64, yo: u64, mut x: u64) -> u32;
+    @indirect fn consulta(fp: u64, yo: u64, mut hr: u32, nada: u64) -> u32;
+    @indirect fn propiedades(fp: u64, yo: u64, id: u64, sal: u64) -> u32;
+}
+
+@derive(Eq) pub struct No { motivo: str }
+
+pub struct Congelada { objeto: u64, volumenes: Vec<str>, dispositivos: Vec<str> }
+
+priv const PENDIENTE: u32 = 0x0004_2309
+priv const CANCELADA: u32 = 0x0004_230B
+
+fn metodo(objeto: u64, i: u64) -> u64 needs { trasvase.win.Sys } { trasvase.mem.u64_en(trasvase.mem.u64_en(objeto) + i * 8) }
+
+fn explicar(paso: str, hr: u32) -> str {
+    match hr {
+        0x8007_0005 => "Windows no da permiso para congelar el disco."
+        0x8004_231F => "No queda sitio en el disco para congelarlo. Libera al menos 1 GB y prueba otra vez."
+        0x8004_230C | 0x8004_230E => "Windows no sabe congelar uno de los volúmenes de este disco."
+        0x8004_2316 => "Otro programa está haciendo ahora mismo una copia de seguridad. Espera a que acabe."
+        0x8004_2313 | 0x8004_2314 => "El disco está demasiado ocupado para congelarlo. Cierra lo que esté escribiendo y prueba otra vez."
+        _ => "Windows no ha podido congelar el disco (${paso}, 0x${hex(hr)})."
+    }
+}
+
+fn hex(x: u32) -> str {
+    let c = "0123456789ABCDEF"
+    let s = ""
+    for i in 0..8u32 {
+        let d = ((x >> (28 - i * 4)) & 15).to_u64()
+        s.push(c[d..d + 1])
+    }
+    s
+}
+
+fn bien(paso: str, hr: u32) fails { No } { if hr >= 0x8000_0000 { fail No { motivo: explicar(paso, hr) } } }
+
+/// Espera a que acabe un paso, mirando cada poco si se ha cancelado.
+fn esperar(paso: str, tarea: u64, m: trasvase.copia.Mando) needs { trasvase.win.Sys, Com } fails { No } {
+    defer { let _ = Com.sola(metodo(tarea, 2), tarea) }
+    let parado = false
+    loop {
+        let hr: u32 = 0
+        bien(paso, Com.consulta(metodo(tarea, 5), tarea, mut hr, 0))?
+        if hr != PENDIENTE {
+            if hr == CANCELADA || parado { fail No { motivo: "Cancelado." } }
+            bien(paso, hr)?
+            return
+        }
+        if m.cancelado() && !parado {
+            parado = true
+            let _ = Com.sola(metodo(tarea, 3), tarea)
+        }
+        trasvase.win.Sys.dormir(100)
+    }
+}
+
+fn paso_largo(paso: str, o: u64, i: u64, m: trasvase.copia.Mando) needs { trasvase.win.Sys, Com } fails { No } {
+    let tarea: u64 = 0
+    bien(paso, Com.da_objeto(metodo(o, i), o, mut tarea))?
+    esperar(paso, tarea, m)?
+}
+
+/// Congela todos los volúmenes a la vez, para que lo de uno case con lo del otro.
+pub fn congelar(volumenes: Vec<str>, m: trasvase.copia.Mando) -> Congelada needs { trasvase.win.Sys, Vss, Com } fails { No } {
+    if volumenes.is_empty() { return Congelada { objeto: 0, volumenes: [], dispositivos: [] } }
+    let hr = Vss.com(.None, 0)
+    if hr != 0x8001_0106 { bien("COM", hr)? }
+    let _ = Vss.com_seguridad(.None, -1, .None, .None, 6, 2, .None, 0x40, .None)
+    let o: u64 = 0
+    bien("inicio", Vss.crear(mut o))?
+    errdefer { let _ = Com.sola(metodo(o, 2), o) }
+    let mem = trasvase.mem.pedir(4096)
+    if mem == 0 { fail No { motivo: "No queda memoria." } }
+    defer trasvase.mem.soltar(mem)
+    bien("preparar", Com.con_puntero(metodo(o, 5), o, 0))?
+    bien("contexto", Com.con_numero(metodo(o, 35), o, 0))?
+    // Copia completa del volumen (5), sin tocar los registros de copias de otros programas.
+    bien("estado", Com.estado(metodo(o, 6), o, false, true, 5, false))?
+    paso_largo("programas", o, 9, m)?
+    bien("conjunto", Com.con_puntero(metodo(o, 36), o, mem))?
+    let i: u64 = 0
+    for v in volumenes {
+        // Proveedor en blanco (lo elige Windows) y 16 bytes para el identificador, en memoria nuestra.
+        bien("añadir", Com.anadir(metodo(o, 37), o, std.sys.utf8_to_utf16_nul("${v}\\"), mem + 64, mem + 128 + i * 16))?
+        i += 1
+    }
+    paso_largo("avisar", o, 14, m)?
+    paso_largo("congelar", o, 38, m)?
+    let dispositivos: Vec<str> = []
+    for k in 0..volumenes.len() {
+        bien("leer", Com.propiedades(metodo(o, 42), o, mem + 128 + k * 16, mem + 1024))?
+        dispositivos.push(trasvase.mem.cadena(trasvase.mem.u64_en(mem + 1024 + 40)))
+    }
+    Congelada { objeto: o, volumenes: volumenes.clone(), dispositivos }
+}
+
+/// Suelta la instantánea y avisa a los programas de que la copia ha acabado.
+pub fn soltar(c: Congelada, m: trasvase.copia.Mando) needs { trasvase.win.Sys, Com } {
+    if c.objeto == 0 { return }
+    try { paso_largo("fin", c.objeto, 27, m)? } catch { No { .. } => () }
+    let _ = Com.sola(metodo(c.objeto, 2), c.objeto)
+}

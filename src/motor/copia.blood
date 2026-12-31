@@ -66,6 +66,9 @@ pub fn Mando.nuevo() -> Mando needs { trasvase.win.Sys } {
     Mando { dir: trasvase.win.direccion(trasvase.win.Sys.reservar(.None, TAM_MANDO, 0x3000, 4)) }
 }
 
+/// El mismo mando sobre memoria que ya existe (cancelar en 0, pausar en 8).
+pub fn Mando.en(dir: u64) -> Mando { Mando { dir } }
+
 fn leer_u64(dir: u64) -> u64 needs { trasvase.win.Sys } {
     let b: [u8; 8] = [0; 8]
     let _ = trasvase.win.Sys.sacar(mut b, trasvase.win.puntero(dir), std.ffi.CSize.from_u64(8))
@@ -91,7 +94,7 @@ pub fn Mando.a_medias(m: Mando) -> u64 needs { trasvase.win.Sys } {
     for i in 0..HUECOS { s += leer_u64(m.dir + 16 + i * 8) }
     s
 }
-fn Mando.esperar(m: Mando) needs { trasvase.win.Sys } {
+pub fn Mando.esperar(m: Mando) needs { trasvase.win.Sys } {
     while m.en_pausa() && !m.cancelado() { trasvase.win.Sys.dormir(60) }
 }
 

@@ -76,6 +76,7 @@ pub shareable extern service Sys {
     fn leer(h: Option<Puntero>, buf: Option<Puntero>, n: u32, mut leidos: u32, solapado: Option<Puntero>) -> i32 = "ReadFile";
     fn escribir(h: Option<Puntero>, buf: Option<Puntero>, n: u32, mut escritos: u32, solapado: Option<Puntero>) -> i32 = "WriteFile";
     fn situar(h: u64, pos: i64, mut nueva: i64, desde: u32) -> i32 = "SetFilePointerEx";
+    fn cortar(h: u64) -> i32 = "SetEndOfFile";
     fn vaciar(h: u64) -> i32 = "FlushFileBuffers";
     fn tam(h: u64, mut n: i64) -> i32 = "GetFileSizeEx";
     fn dormir(ms: u32) = "Sleep";

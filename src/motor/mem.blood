@@ -1,0 +1,44 @@
+/// Memoria pedida a Windows y leída por su dirección. Sólo para hablar con él y para los trozos grandes.
+namespace trasvase.mem
+
+/// Pide memoria a cero. Devuelve 0 si no queda.
+pub fn pedir(n: u64) -> u64 needs { trasvase.win.Sys } { trasvase.win.direccion(trasvase.win.Sys.reservar(.None, n, 0x3000, 4)) }
+pub fn soltar(dir: u64) needs { trasvase.win.Sys } { let _ = trasvase.win.Sys.soltar(trasvase.win.puntero(dir), 0, 0x8000) }
+
+pub fn leer(dir: u64, n: u64) -> Vec<u8> needs { trasvase.win.Sys } {
+    let b: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = trasvase.win.Sys.sacar(mut b, trasvase.win.puntero(dir), std.ffi.CSize.from_u64(n)) }
+    b
+}
+
+pub fn poner(dir: u64, b: [u8]) needs { trasvase.win.Sys } {
+    if b.len() > 0 { let _ = trasvase.win.Sys.meter(trasvase.win.puntero(dir), b, std.ffi.CSize.from_u64(b.len())) }
+}
+
+pub fn u64_en(dir: u64) -> u64 needs { trasvase.win.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = trasvase.win.Sys.sacar(mut b, trasvase.win.puntero(dir), std.ffi.CSize.from_u64(8))
+    trasvase.win.u64_en(b, 0)
+}
+
+pub fn poner_u64(dir: u64, x: u64) needs { trasvase.win.Sys } {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = ((x >> (i * 8)) & 0xFF).to_u8() }
+    let _ = trasvase.win.Sys.meter(trasvase.win.puntero(dir), b, std.ffi.CSize.from_u64(8))
+}
+
+/// Texto UTF-16 acabado en cero.
+pub fn cadena(dir: u64) -> str needs { trasvase.win.Sys } {
+    if dir == 0 { return "" }
+    let w: Vec<u16> = []
+    let i: u64 = 0
+    while i < 4096 {
+        let b: [u8; 2] = [0; 2]
+        let _ = trasvase.win.Sys.sacar(mut b, trasvase.win.puntero(dir + i * 2), std.ffi.CSize.from_u64(2))
+        let x = trasvase.win.u16_en(b, 0)
+        if x == 0 { break }
+        w.push(x)
+        i += 1
+    }
+    trasvase.win.texto(w)
+}

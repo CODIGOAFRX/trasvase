@@ -16,11 +16,13 @@ fn animaciones() -> bool needs { Escritorio } {
 fn abrir_selector(mut s: App, ruta: str) needs { trasvase.win.Sys } {
     s.sel_ruta = ruta.clone()
     s.sel_carpetas = []
+    s.sel_archivos = []
     s.sel_fallo = ""
     if ruta.is_empty() { return }
     try {
         for e in trasvase.arbol.listar(ruta)? {
             if e.es_carpeta() && e.atr & trasvase.win.ATR_SISTEMA == 0 { s.sel_carpetas.push(e.nombre.clone()) }
+            else if s.selector is .Some(.Img) && !e.es_carpeta() && e.nombre.lower().ends_with(".vhdx") && !e.nombre.lower().ends_with(".a-medias.vhdx") { s.sel_archivos.push(e.nombre.clone()) }
         }
     } catch { trasvase.win.Fallo { codigo, .. } => s.sel_fallo = trasvase.win.explicar(codigo) }
     s.sel_carpetas.sort_by { (x: str, y: str) -> std.Ordering => x.lower().cmp(y.lower()) }
@@ -66,9 +68,17 @@ fn proponer(s: App, de: str) -> str {
 pub fn atender(
     mut s: App, move msg: Msg, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>
     t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, mando: trasvase.copia.Mando, ahora: u64, mut c: ui.Cmds<Msg>,
-) needs { trasvase.win.Sys } {
+) needs { trasvase.win.Sys, trasvase.encargo.Hoja } {
     match msg {
-        .Tic => sincronizar(mut s, b, t, mando, ahora)
+        .Tic => {
+            sincronizar(mut s, b, t, mando, ahora)
+            if s.instalar && s.version.clone() is .Lista { ruta: r, .. } {
+                let ruta = r.clone()
+                s.instalar = false
+                // Con algo en marcha no se cierra: se queda lista y se ofrece el botón.
+                if !s.ocupado() { instalar(mut s, move ruta, mut c) }
+            }
+        }
         .Ir { p } => {
             if s.pagina != p {
                 s.confirmando = ""
@@ -76,6 +86,10 @@ pub fn atender(
                 s.aviso = ""
             }
             s.pagina = p
+            s.clon_seguro = false
+            let mira = p == .Clonar
+            std.sync.Shared.with_mutex(b) { mut x => x.con_fisicos = mira }
+            if mira { trasvase.taller.pedir(b, .Discos) }
         }
         .Entrar { ruta } => {
             s.pagina = .Espacio
@@ -93,7 +107,7 @@ pub fn atender(
             if s.selector == .Some(campo) {
                 s.selector = .None
             } else {
-                let r = limpia(match campo { .De => s.de, .A => s.a, .MuDe => s.mu_de, .MuA => s.mu_a })
+                let r = limpia(match campo { .De => s.de, .A => s.a, .MuDe => s.mu_de, .MuA => s.mu_a, .Img => trasvase.win.padre(s.clon_img) ?? "", .ImgCarpeta => s.clon_carpeta })
                 // Se abre en la carpeta escrita o en la más cercana que exista.
                 while !r.is_empty() && trasvase.win.Sys.atributos(trasvase.win.ancha(r)) == trasvase.win.ATR_INVALIDO { r = trasvase.win.padre(r) ?? "" }
                 s.selector = .Some(campo)
@@ -159,6 +173,7 @@ pub fn atender(
         .Confirmar { origen } => s.confirmando = origen.clone()
         .NoConfirmar => {
             s.confirmando = ""
+            s.clon_seguro = false
             s.selector = .None
         }
         // Forzar sólo vale para la mudanza que se acaba de comprobar.
@@ -166,6 +181,51 @@ pub fn atender(
         .Devolver { m } => mandar(mut s, b, .Devolver { m: m.clone() })
         .Seguir { m } => mandar(mut s, b, .Mudar { m: m.clone() })
         .Olvidar { m } => trasvase.taller.pedir(b, .Olvidar { m: m.clone() })
+        .ClonQue { que } => {
+            s.clon_que = que
+            s.clon_a = ""
+            s.clon_seguro = false
+            s.selector = .None
+        }
+        .ClonDe { huella } => {
+            s.clon_de = huella.clone()
+            s.clon_a = ""
+            s.clon_seguro = false
+        }
+        .ClonA { huella } => {
+            s.clon_a = huella.clone()
+            s.clon_seguro = false
+        }
+        .ClonEstirar { si } => s.clon_estirar = si
+        .ClonPedir => if s.clon_impide() is .None { s.clon_seguro = true }
+        .ClonHacer => if s.clon_impide() is .None && !s.ocupado() && (s.clon_seguro || s.clon_que is .Guardar) {
+            let p = pedido(s)
+            let que = s.clon_que
+            let de = if que is .Recuperar { trasvase.win.nombre(p.ruta) } else if s.fisico(s.clon_de) is .Some(d) { nombre_fisico(d) } else { "" }
+            let a = if que is .Guardar { p.ruta.clone() } else if s.fisico(s.clon_a) is .Some(d) { nombre_fisico(d) } else { "" }
+            s.clon_seguro = false
+            s.clon_a = ""
+            s.disco = FotoDisco { que, de, a, fase: .Esperando }
+            mandar(mut s, b, .Disco { p })
+        }
+        .BuscarVersion => {
+            s.version = .Buscando
+            std.sync.Shared.with_mutex(b) { mut x => x.buscar_version = true }
+        }
+        .Actualizar => if !s.ocupado() {
+            if s.version.clone() is .Lista { ruta: r, .. } {
+                let ruta = r.clone()
+                instalar(mut s, move ruta, mut c) } else {
+                s.instalar = true
+                std.sync.Shared.with_mutex(b) { mut x => x.bajar_version = true }
+            }
+        }
+        .LuegoVersion => if s.version is .Hay { p } { s.version_luego = p.numero.clone() }
+        .ClonOtra => {
+            s.disco = FotoDisco {}
+            s.aviso = ""
+            trasvase.taller.pedir(b, .Discos)
+        }
         .Pausar => mando.pausar(!mando.en_pausa())
         .Cancelar => mando.cancelar()
         .CerrarAviso => s.aviso = ""
@@ -180,6 +240,24 @@ pub fn atender(
             }
         }
     }
+}
+
+/// Abre el instalador y se quita de en medio.
+fn instalar(mut s: App, move ruta: str, mut c: ui.Cmds<Msg>) needs { trasvase.encargo.Hoja } {
+    if trasvase.version.instalar(ruta) { c.quit() } else { s.version = .Fallo { motivo: "Windows no ha podido abrir el instalador. Está en ${ruta}." } }
+}
+
+fn pedido(s: App) -> trasvase.encargo.Pedido {
+    let p = trasvase.encargo.Pedido { que: s.clon_que, de: 0, huella_de: "", a: 0, huella_a: "", ruta: "", estirar: s.clon_estirar, solo_virtuales: false }
+    if s.clon_que is .Recuperar { p.ruta = limpia(s.clon_img) } else if s.fisico(s.clon_de) is .Some(d) {
+        p.de = d.numero
+        p.huella_de = d.huella()
+    }
+    if s.clon_que is .Guardar { p.ruta = trasvase.win.unir(limpia(s.clon_carpeta), nombre_imagen(s)) } else if s.fisico(s.clon_a) is .Some(d) {
+        p.a = d.numero
+        p.huella_a = d.huella()
+    }
+    p
 }
 
 fn ir_a(mut s: App, ruta: str, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>) {
@@ -217,7 +295,7 @@ fn mandar(mut s: App, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buz
     s.confirmando = ""
     s.selector = .None
     s.foto = Foto {}
-    s.foto_de = match o { .Comparar { .. } => .Comparar, .Copiar { .. } => .Trasvases, _ => .Mudanzas }
+    s.foto_de = match o { .Comparar { .. } => .Comparar, .Copiar { .. } => .Trasvases, .Disco { .. } => .Clonar, _ => .Mudanzas }
     s.moviendo = .Some(o.clone())
     s.avisado = false
     trasvase.taller.pedir(b, o)
@@ -240,6 +318,11 @@ fn escribir(mut s: App, c: Campo, x: str, b: view std.sync.Shared<std.sync.Mutex
             s.mu_a = x.clone()
             revisar_nueva(mut s, b)
         }
+        .Img => {
+            s.clon_img = x.clone()
+            s.selector = .None
+        }
+        .ImgCarpeta => s.clon_carpeta = x.clone()
     }
 }
 
@@ -255,6 +338,14 @@ fn sincronizar(
             s.nube = false
             for d in s.volumenes { if d.nube { s.nube = true } }
             s.filas = x.filas.clone()
+            s.fisicos = x.fisicos.clone()
+            s.version = x.version.clone()
+            // Se propone el disco de Windows, que es lo que casi siempre se quiere copiar. El destino, nunca.
+            if s.clon_de.is_empty() { for d in s.fisicos { if d.de_sistema && d.incopiable() is .None { s.clon_de = d.huella() } } }
+            if x.disco is .Some(e) {
+                if s.moviendo is .Some(.Disco { .. }) { s.disco.tomar(e, mando.en_pausa(), ahora) }
+                if !(x.moviendo is .Some(_)) { x.disco = .None }
+            }
             s.velocidades = x.velocidades.clone()
             s.midiendo = x.midiendo.clone()
             s.pesando = if x.pesando == s.ruta { x.pesando.clone() } else { "" }
@@ -289,10 +380,18 @@ fn sincronizar(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.copia.Avance, Escritorio, ui.WindowHost } { abrir() }
+    let a = provide { std.sys.Host } { std.os.args() }
+    // Este mismo programa, lanzado con permiso de administrador, es quien copia los discos enteros.
+    if a.len() == 2 && a[0] == "--disco" {
+        return provide {
+            std.sys.Host, std.tasks.PoolTasks, std.Unsafe, trasvase.win.Sys, trasvase.fisico.Vol, trasvase.encargo.Hoja, trasvase.instantanea.Vss
+            trasvase.instantanea.Com, trasvase.imagen.Virt, trasvase.imagen.Permiso
+        } { trasvase.imagen.servir(a[1]) }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.fisico.Vol, trasvase.encargo.Hoja, trasvase.version.Red, trasvase.copia.Avance, Escritorio, ui.WindowHost } { abrir() }
 }
 
-fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.copia.Avance, Escritorio, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.fisico.Vol, trasvase.encargo.Hoja, trasvase.version.Red, trasvase.copia.Avance, Escritorio, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let b = std.sync.Shared.new_mutex(trasvase.taller.Buzon {})
     let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
     defer {
@@ -301,14 +400,17 @@ fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.copia.Avanc
     }
     let mando = trasvase.copia.Mando.nuevo()
     let usuario = std.sys.Env.var("USERPROFILE") ?? "C:\\Users"
-    let diario = "${std.sys.Env.var("TRASVASE_DATOS") ?? "${std.sys.Env.var("LOCALAPPDATA") ?? usuario}\\Trasvase"}\\mudanzas.json"
+    let datos = std.sys.Env.var("TRASVASE_DATOS") ?? "${std.sys.Env.var("LOCALAPPDATA") ?? usuario}\\Trasvase"
+    let diario = "${datos}\\mudanzas.json"
+    let descargas = "${datos}\\actualizacion"
     let temporal = std.sys.Env.var("TEMP") ?? ""
-    let s = App { usuario }
+    let s = App { usuario, hoy: trasvase.texto.fecha(std.time.wall_ns() / 1_000_000_000) }
     let motion_pref: ui.MotionPref = if animaciones() { .Full } else { .Reduced }
     let salida: u8 = 0
     scope {
         let mira = fork { trasvase.taller.mirar(b, diario, temporal) }
         let mueve = fork { trasvase.taller.mover(b, t, mando, diario) }
+        let pregunta = fork { trasvase.taller.versiones(b, descargas) }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         r.font(LETRA, "Consolas")
         r.font(LETRA_FUERTE, "Consolas", 3)
@@ -323,7 +425,7 @@ fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.copia.Avanc
                     sh.window_with(ui.app.MAIN, "Trasvase", espec)
                     if s.ocupado() { sh.on_close(.QuiereCerrar) }
                     // Con algo en marcha se mira diez veces por segundo; parado, dos.
-                    sh.every("tic", std.time.millis(if s.ocupado() || !s.pesando.is_empty() || !s.midiendo.is_empty() || s.volumenes.is_empty() { 100 } else { 500 }), .Tic)
+                    sh.every("tic", std.time.millis(if s.ocupado() || !s.pesando.is_empty() || !s.midiendo.is_empty() || s.volumenes.is_empty() || s.version is .Bajando { .. } | .Buscando { 100 } else { 500 }), .Tic)
                 }
                 { (_w, s, mut v) -> () => dibujar(s, mut v) }
                 { (mut s, move msg, mut c) -> () => atender(mut s, move msg, b, t, mando, std.sys.Clock.now(), mut c) }
@@ -340,6 +442,7 @@ fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.copia.Avanc
         std.sync.Shared.with_mutex(b) { mut x => x.cerrar = true }
         std.tasks.Task.join_ok(move mira)
         std.tasks.Task.join_ok(move mueve)
+        std.tasks.Task.join_ok(move pregunta)
     }
     salida
 }

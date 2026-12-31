@@ -1,0 +1,332 @@
+/// Pantalla «Clonar»: un disco entero a otro disco, a un archivo o de vuelta.
+/// El destino nunca viene elegido, y lo que se va a borrar se dice con su nombre antes de confirmarlo.
+namespace trasvase.ventana
+
+/// Cómo va la copia del disco, resumido para dibujarla.
+pub struct FotoDisco {
+    fase: trasvase.encargo.Fase = .Nada
+    que: trasvase.encargo.Que = .Clonar
+    de: str = ""
+    a: str = ""
+    total: u64 = 0
+    copiado: u64 = 0
+    comprobado: u64 = 0
+    celdas: Vec<u8> = []
+    pausa: bool = false
+    ritmo: f64 = 0.0
+    antes_hechos: u64 = 0
+    antes_ns: u64 = 0
+}
+
+pub fn FotoDisco.hechos(f: FotoDisco) -> u64 { f.copiado + f.comprobado }
+
+/// Copiar y releer cuentan lo mismo. No llega a 100 hasta que el disco está rematado.
+pub fn FotoDisco.tanto(f: FotoDisco) -> u64 {
+    if f.fase is .Terminado { return 100 }
+    if f.total == 0 { return 0 }
+    std.num.min<u64>(f.hechos() / 2 * 100 / f.total, 99)
+}
+
+pub fn FotoDisco.tomar(mut f: FotoDisco, e: trasvase.encargo.Estado, pausa: bool, ahora: u64) {
+    f.fase = e.fase
+    f.total = e.total
+    f.copiado = e.copiado
+    f.comprobado = e.comprobado
+    if !e.celdas.is_empty() { f.celdas = e.celdas.clone() }
+    let seguia = !f.pausa
+    f.pausa = pausa
+    if pausa || !seguia || f.antes_ns == 0 || f.hechos() < f.antes_hechos {
+        f.antes_ns = ahora
+        f.antes_hechos = f.hechos()
+    } else if ahora - f.antes_ns >= 1_000_000_000 {
+        let v = (f.hechos() - f.antes_hechos).to_f64() * 1_000_000_000.0 / (ahora - f.antes_ns).to_f64()
+        f.ritmo = if f.ritmo == 0.0 { v } else { f.ritmo * 0.7 + v * 0.3 }
+        f.antes_ns = ahora
+        f.antes_hechos = f.hechos()
+    }
+}
+
+pub fn App.fisico(s: App, huella: str) -> Option<trasvase.fisico.Disco> {
+    if huella.is_empty() { return .None }
+    for d in s.fisicos { if d.huella() == huella { return .Some(d.clone()) } }
+    .None
+}
+
+/// «Samsung T7 (E:)»: el modelo, que es lo que pone en la pegatina, y sus letras.
+pub fn nombre_fisico(d: trasvase.fisico.Disco) -> str {
+    let l = ""
+    for p in d.partes { if !p.letra.is_empty() { l = if l.is_empty() { "${p.letra}:" } else { "${l}, ${p.letra}:" } } }
+    let m = if d.bus == trasvase.fisico.BUS_ESPACIO { "Espacio de almacenamiento" } else if d.modelo.is_empty() { "Disco ${d.numero}" } else { trasvase.texto.recortar(d.modelo, 28) }
+    if l.is_empty() { m } else { "${m} (${l})" }
+}
+
+fn conexion(d: trasvase.fisico.Disco) -> str { match d.bus { 17 => ", NVMe", 7 => ", USB", 11 | 3 | 8 => ", SATA", 15 => ", imagen montada", _ => "" } }
+
+/// Lo que hay dentro, dicho para que se reconozca antes de borrarlo.
+pub fn contenido(d: trasvase.fisico.Disco) -> str {
+    let s = ""
+    for p in d.partes {
+        if p.usado == 0 || p.clase is .Efi | .Recuperacion | .Reservada { continue }
+        let n = if !p.etiqueta.is_empty() { trasvase.texto.recortar(p.etiqueta, 24) } else if !p.letra.is_empty() { "${p.letra}:" } else { "una partición sin nombre" }
+        let uno = "${trasvase.texto.peso(p.usado)} en ${n}${if p.letra.is_empty() || p.etiqueta.is_empty() { "" } else { " (${p.letra}:)" }}"
+        s = if s.is_empty() { uno } else { "${s}, ${uno}" }
+    }
+    if !s.is_empty() { s } else if d.partes.is_empty() { "" } else { "particiones que Windows no sabe leer" }
+}
+
+/// Qué falta para poder empezar, o `None` si ya está todo.
+pub fn App.clon_impide(s: App) -> Option<str> {
+    if s.clon_que is .Recuperar {
+        if !s.clon_img.lower().ends_with(".vhdx") { return .Some("Elige la imagen que quieres recuperar.") }
+    } else if s.fisico(s.clon_de) is .Some(o) {
+        if o.incopiable() is .Some(m) { return .Some(m) }
+    } else { return .Some("Elige el disco que quieres copiar.") }
+    if s.clon_que is .Guardar {
+        if s.clon_carpeta.len() < 3 || s.volumen(s.clon_carpeta) is .None { return .Some("Elige en qué carpeta se guarda la imagen.") }
+        if s.volumen(s.clon_carpeta) is .Some(v) {
+            if v.nube { return .Some("Esa unidad guarda sus archivos en otro disco tuyo y lo llenaría. Elige un disco de verdad.") }
+            if v.sistema.starts_with("FAT") { return .Some("Ese disco está en ${v.sistema}, que no admite archivos de más de 4 GB. Elige otro.") }
+            if s.fisico(s.clon_de) is .Some(o) { for p in o.partes { if p.letra == v.letra { return .Some("La imagen no se puede guardar en el mismo disco que copias.") } } }
+        }
+        return .None
+    }
+    match s.fisico(s.clon_a) {
+        .None => .Some("Elige el disco de destino.")
+        .Some(d) => s.clon_no_sirve(d)
+    }
+}
+
+/// Al recuperar no se sabe lo que mide la imagen hasta abrirla: eso lo comprueba el motor antes de borrar.
+pub fn App.clon_no_sirve(s: App, d: trasvase.fisico.Disco) -> Option<str> {
+    if s.clon_que is .Recuperar { return d.intocable() }
+    if s.fisico(s.clon_de) is .Some(o) { trasvase.imagen.no_sirve(o, d) } else { d.intocable() }
+}
+
+/// Espacio que sobraría en el destino y que puede aprovechar la partición de Windows.
+fn sobra(s: App) -> u64 {
+    if s.clon_que is .Recuperar { return 0 }
+    if s.fisico(s.clon_de) is .Some(o) && s.fisico(s.clon_a) is .Some(d) {
+        let m = trasvase.imagen.minimo(o)
+        if d.total > m + 1_073_741_824 { return d.total - m }
+    }
+    0
+}
+
+pub fn nombre_imagen(s: App) -> str {
+    let n = if s.fisico(s.clon_de) is .Some(o) { if o.modelo.is_empty() { "Disco" } else { o.modelo.clone() } } else { "Disco" }
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] { n = n.replace(c, "-") }
+    "${n} ${s.hoy}.vhdx"
+}
+
+// ------------------------------------------------------------ Dibujo
+
+fn clonar(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    cabecera(mut v, "Clonar", "Un disco entero, sin salir de Windows.", ancho, 0.0, { mut _v => () })
+    let copiando = s.moviendo is .Some(.Disco { .. })
+    if copiando || !(s.disco.fase is .Nada) {
+        copia_disco(s, mut v, ancho, copiando)
+        return
+    }
+    v.row("modo", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.row("o", ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(2.0) }) }) { mut v =>
+            for q in [trasvase.encargo.Que.Clonar, trasvase.encargo.Que.Guardar, trasvase.encargo.Que.Recuperar] {
+                let puesta = s.clon_que == q
+                let t = match q { .Clonar => "A otro disco", .Guardar => "A un archivo", .Recuperar => "Recuperar" }
+                v.stack(t, ui.Box { w: .Hug }) { mut v =>
+                    let st = v.style(ui.Style { font: letra(NORMAL, false), color: .Some(if puesta { blanco() } else { tenue() }), hover_color: .Some(blanco()), bg: .Some(if puesta { alto() } else { ui.Color.clear() }), pad: ui.Insets.xy(12.0, 6.0), transition: .Curve(motion.SNAP.enter) })
+                    v.button_styled("b", t, st, .ClonQue { que: q })
+                    v.describe_radio(puesta)
+                }
+            }
+        }
+        di(mut v, "q", trasvase.texto.recortar(match s.clon_que {
+            .Clonar => "El disco nuevo queda listo para arrancar."
+            .Guardar => "Un solo archivo con el disco entero dentro."
+            .Recuperar => "Devuelve una imagen guardada a un disco."
+        }, ((ancho - 330.0) / (NORMAL * PASO)).to_u64()), NORMAL, gris())
+    }
+    if s.fisicos.is_empty() {
+        di(mut v, "mirando", "Mirando los discos…", NORMAL, gris())
+        return
+    }
+    let w = (ancho - 20.0) / 2.0
+    v.row("lados", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+        v.col("de", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+            if s.clon_que is .Recuperar {
+                archivo(s, mut v, "Imagen que recuperas", s.clon_img, "", .Img)
+            } else {
+                di(mut v, "r", "Lo que copias", NORMAL, gris())
+                for bien in [true, false] {
+                    for d in s.fisicos { if (d.incopiable() is .None) == bien { ficha(mut v, d, d.huella() == s.clon_de, d.incopiable(), w, .ClonDe { huella: d.huella() }) } }
+                }
+            }
+        }
+        v.col("a", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+            if s.clon_que is .Guardar {
+                archivo(s, mut v, "Carpeta donde se guarda", s.clon_carpeta, "Se llamará ${nombre_imagen(s)}", .ImgCarpeta)
+            } else {
+                di(mut v, "r", "Adónde. Se borrará lo que tenga.", NORMAL, gris())
+                let alguno = false
+                // Primero los que sirven; los que no, detrás y con su motivo.
+                for bien in [true, false] {
+                    for d in s.fisicos {
+                        let no = s.clon_no_sirve(d)
+                        if (no is .None) != bien || !(s.clon_que is .Recuperar) && d.huella() == s.clon_de { continue }
+                        if bien { alguno = true }
+                        if !bien && !alguno {
+                            v.col("nada", ui.Box { style: caja(mut v) }) { mut v => di(mut v, "t", trasvase.texto.recortar("Conecta el disco nuevo y aparecerá aquí.", ((w - 30.0) / (NORMAL * PASO)).to_u64()), NORMAL, blanco()) }
+                            alguno = true
+                        }
+                        ficha(mut v, d, bien && d.huella() == s.clon_a, no, w, .ClonA { huella: d.huella() })
+                    }
+                }
+            }
+        }
+    }
+    if s.selector is .Some(.Img | .ImgCarpeta) { selector(s, mut v, ancho) }
+    resumen(s, mut v, ancho)
+}
+
+fn archivo(s: App, mut v: ui.View<Msg>, rotulo: str, valor: str, pie: str, c: Campo) {
+    ruta(mut v, "ruta", rotulo, valor, pie, c, s.ocupado())
+}
+
+/// Un disco que se puede elegir. Si no se puede, dice por qué y no responde.
+fn ficha(mut v: ui.View<Msg>, d: trasvase.fisico.Disco, puesta: bool, no: Option<str>, w: f32, move msg: Msg) {
+    let vale = no is .None
+    let letras = std.num.max<u64>((std.num.max<f32>(w - 30.0, 0.0) / (NORMAL * PASO)).to_u64(), 24)
+    v.col("f${d.numero}", ui.Box { gap: 7.0, style: v.style(ui.Style {
+        bg: .Some(if puesta { alto() } else { panel() }), hover_bg: if vale { .Some(alto()) } else { .None }, border_w: 1.0
+        border: .Some(if puesta { azul_claro() } else { filete() }), pad: ui.Insets.xy(14.0, 12.0), transition: .Curve(motion.SNAP.enter)
+    }) }) { mut v =>
+        if vale {
+            v.on_click(move msg)
+            v.describe_radio(puesta)
+        }
+        v.row("n", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            di(mut v, "t", trasvase.texto.recortar(nombre_fisico(d), letras - 16), NORMAL, if vale { blanco() } else { tenue() }, true)
+            v.space()
+            di(mut v, "g", "${trasvase.texto.peso(d.total)}${conexion(d)}", NORMAL, if vale { gris() } else { tenue() })
+        }
+        if no is .Some(m) {
+            v.text_box("no", m, .Fixed(w - 30.0), .Hug, v.style(ui.Style { font: ui.Font { line_height: 18.0, ..letra(NORMAL, false) }, color: .Some(tenue()) }))
+        } else {
+            tira(mut v, "tira", w - 30.0, 10.0, partes_fisicas(d), d.total.to_f64(), if puesta { alto() } else { panel() })
+            di(mut v, "u", trasvase.texto.recortar(if d.partes.is_empty() { "Vacío" } else { contenido(d) }, letras), NORMAL, gris())
+        }
+    }
+}
+
+fn partes_fisicas(d: trasvase.fisico.Disco) -> Vec<(f64, ui.Color)> {
+    let out: Vec<(f64, ui.Color)> = []
+    for i in 0..d.partes.len() { if d.partes[i].usado > 0 { out.push((d.partes[i].usado.to_f64(), de_carpeta(i))) } }
+    out
+}
+
+/// Lo que va a pasar, y el botón. Si se borra algo, el segundo botón lo dice con su nombre.
+fn resumen(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let no = s.clon_impide()
+    let d = s.fisico(s.clon_a)
+    let sigue = if s.ocupado() { Option.Some("Hay otro trabajo en marcha. Espera a que acabe.") } else { no }
+    v.col("resumen", ui.Box { gap: 14.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(if s.clon_seguro { rojo() } else { filete() }), pad: ui.Insets.all(20.0) }) }) { mut v =>
+        let ancho_t = ancho - 42.0
+        let largo = v.style(ui.Style { font: ui.Font { line_height: 20.0, ..letra(NORMAL, false) }, color: .Some(gris()) })
+        if s.clon_seguro && sigue is .None && d is .Some(x) {
+            let hay = contenido(x)
+            titulo(mut v, "t", "Se borrará ${trasvase.texto.recortar(nombre_fisico(x), 44)}", "", 16.0)
+            v.text_box("q", if hay.is_empty() { "Está vacío, así que no pierdes nada." } else { "Perderás ${hay}. No se puede deshacer." }, .Fixed(ancho_t), .Hug, largo)
+            v.row("b", ui.Box { gap: 8.0 }) { mut v =>
+                boton(mut v, "si", if hay.is_empty() { "Clonar aquí" } else { "Borrarlo y ${if s.clon_que is .Recuperar { "recuperar" } else { "clonar" }}" }, .ClonHacer, .Peligro)
+                boton(mut v, "no", "Volver", .NoConfirmar)
+            }
+            return
+        }
+        if sobra(s) > 0 && sigue is .None && s.clon_que is .Clonar {
+            v.row("estirar", ui.Box { gap: 10.0, align: .Center, w: .Hug }) { mut v =>
+                v.on_click(.ClonEstirar { si: !s.clon_estirar })
+                v.describe_switch(s.clon_estirar)
+                v.stack("caja", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(if s.clon_estirar { blanco() } else { fondo() }), border_w: 1.0, border: .Some(if s.clon_estirar { blanco() } else { tenue() }), transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
+                    if s.clon_estirar {
+                        v.canvas("m", ui.Size { w: 14.0, h: 14.0 }) { mut p, _t =>
+                            let st = ui.canvas.StrokeStyle { width: 2.0, ink: fondo(), caps: 1 }
+                            p.line(ui.canvas.Pt.new(3.0, 7.5), ui.canvas.Pt.new(6.0, 10.5), st)
+                            p.line(ui.canvas.Pt.new(6.0, 10.5), ui.canvas.Pt.new(11.5, 4.0), st)
+                        }
+                    }
+                }
+                di(mut v, "t", "Aprovechar los ${trasvase.texto.peso(sobra(s))} que sobran", NORMAL, blanco())
+            }
+        }
+        let q = match (sigue, s.clon_que) {
+            (.Some(m), _) => m
+            (_, .Guardar) => "Hará falta sitio para lo que ocupa el disco. Se comprueba antes de empezar, y al acabar se relee entero."
+            (_, .Recuperar) => "La imagen no se toca. Al acabar se relee el disco entero para comprobar que es idéntico."
+            _ => "Puedes seguir usando el ordenador. Al acabar se releen los dos discos para comprobar que son idénticos."
+        }
+        v.text_box("q", q, .Fixed(ancho_t), .Hug, largo)
+        v.row("b", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            boton(mut v, "va", match s.clon_que { .Clonar => "Clonar disco", .Guardar => "Guardar imagen", .Recuperar => "Recuperar imagen" }, if s.clon_que is .Guardar { .ClonHacer } else { .ClonPedir }, .Principal, sigue is .Some(_))
+            di(mut v, "uac", "Windows te pedirá permiso.", NORMAL, tenue())
+        }
+    }
+}
+
+fn paso_disco(f: FotoDisco) -> str {
+    match f.fase {
+        .Nada | .Esperando => "Esperando tu permiso en la ventana de Windows"
+        .Preparando => "Preparando"
+        .Congelando => "Congelando el disco un momento"
+        .Rematando => "Dejándolo listo"
+        .Terminado => "Terminado"
+        .Cancelado => "Cancelado"
+        .Fallo => "No se ha terminado"
+        .Copiando | .Comprobando => {
+            if f.pausa { return "En pausa" }
+            if f.ritmo < 1.0 { return "Empezando" }
+            let falta = f.total * 2
+            let queda = if falta > f.hechos() { ((falta - f.hechos()).to_f64() / f.ritmo).to_u64() } else { 0 }
+            "${trasvase.texto.peso(f.ritmo.to_u64())}/s, ${trasvase.texto.duracion(queda)}"
+        }
+    }
+}
+
+fn copia_disco(s: App, mut v: ui.View<Msg>, ancho: f32, copiando: bool) {
+    let f = s.disco
+    let lado: f32 = 250.0
+    let mapa_w = ancho - lado - 32.0
+    v.row("marcha", ui.Box { gap: 32.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+        v.col("izq", ui.Box { w: .Fixed(mapa_w), gap: 14.0 }) { mut v =>
+            titulo(mut v, "t", trasvase.texto.recortar(f.de, 30), trasvase.texto.recortar("A ${f.a}.", 34), 16.0)
+            if f.celdas.is_empty() || f.total == 0 { puntos(mut v, "espera", mapa_w, 347.0, fondo()) }
+            else { mapa(mut v, "mapa", mapa_w, f.celdas, true, "${f.tanto()} % hecho") }
+        }
+        v.col("der", ui.Box { w: .Fixed(lado), gap: 8.0 }) { mut v =>
+            di(mut v, "pct", "${f.tanto()} %", 52.0, if f.fase is .Fallo { naranja() } else { blanco() }, true)
+            v.describe_live_polite()
+            v.text_box("ritmo", paso_disco(f), .Fixed(lado), .Hug, v.style(ui.Style { font: ui.Font { line_height: 18.0, ..letra(NORMAL, false) }, color: .Some(gris()) }))
+            v.spacer("a", .Fixed(1.0), .Fixed(10.0))
+            dato(mut v, "ok", 3, "Idéntico", f.comprobado)
+            dato(mut v, "co", 7, "Por comprobar", if f.copiado > f.comprobado { f.copiado - f.comprobado } else { 0 })
+            dato(mut v, "pe", 0, "Por copiar", if f.total > f.copiado { f.total - f.copiado } else { 0 })
+            v.spacer("b", .Fixed(1.0), .Fixed(10.0))
+            if copiando {
+                v.row("mandos", ui.Box { gap: 8.0 }) { mut v =>
+                    let quieto = !(f.fase is .Copiando | .Comprobando)
+                    boton(mut v, "pa", if f.pausa { "Seguir" } else { "Pausar" }, .Pausar, if f.pausa { .Principal } else { .Normal }, quieto)
+                    boton(mut v, "ca", "Cancelar", .Cancelar, .Callado, f.fase is .Nada | .Esperando | .Rematando)
+                }
+            } else {
+                boton(mut v, "otra", "Volver a los discos", .ClonOtra)
+            }
+        }
+    }
+}
+
+fn dato(mut v: ui.View<Msg>, key: str, e: u8, texto: str, n: u64) {
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.rect("c", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(if e == 0 { filete() } else { color_celda(e) }) }) })
+        di(mut v, "t", texto, NORMAL, gris())
+        v.space()
+        di(mut v, "n", trasvase.texto.peso(n), NORMAL, blanco(), true)
+    }
+}

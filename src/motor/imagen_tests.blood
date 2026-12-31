@@ -1,0 +1,91 @@
+/// Lo que decide si un disco se puede borrar. Aquí un fallo cuesta un disco entero.
+namespace trasvase.imagen
+
+fn parte(desde: u64, largo: u64, clase: trasvase.fisico.Clase, sistema: str) -> trasvase.fisico.Parte {
+    let nada: [u8; 16] = [0; 16]
+    trasvase.fisico.Parte { desde, largo, tipo: nada, id: nada, cola: [], clase, volumen: "", letra: "", etiqueta: "", sistema: sistema.clone(), usado: 0 }
+}
+
+fn disco(numero: u32, total: u64, move partes: Vec<trasvase.fisico.Parte>) -> trasvase.fisico.Disco {
+    let nada: [u8; 16] = [0; 16]
+    trasvase.fisico.Disco { numero, modelo: "Prueba", serie: "", bus: 7, total, sector: 512, legible: true, gpt: true, id: nada, partes, de_sistema: false }
+}
+
+/// El reparto de un portátil corriente: reservada, recuperación, arranque, Windows y otra recuperación.
+fn portatil() -> trasvase.fisico.Disco {
+    disco(1, 250_059_350_016, [
+        parte(17_408, 134_217_728, .Reservada, ""), parte(135_266_304, 523_239_424, .Recuperacion, "NTFS"), parte(658_505_728, 104_857_600, .Efi, "FAT32")
+        parte(763_363_328, 248_140_267_520, .Datos, "NTFS"), parte(248_903_630_848, 1_155_530_752, .Recuperacion, "NTFS")
+    ])
+}
+
+test "un disco igual recibe el mismo reparto" {
+    let .Some(v) = reparto(portatil(), 250_059_350_016, true) else { assert false; return }
+    for s in v { assert s.desde == s.a && s.largo == s.nuevo }
+}
+
+test "al estirar crece Windows, la recuperación se corre y nada se pisa" {
+    let o = portatil()
+    let total: u64 = 1_000_204_886_016
+    let .Some(v) = reparto(o, total, true) else { assert false; return }
+    assert v[3].nuevo > v[3].largo
+    assert v[3].a == v[3].desde
+    assert v[4].a > v[4].desde
+    assert (v[4].a - v[4].desde) % 1_048_576 == 0
+    let fin: u64 = 0
+    for s in v {
+        assert s.a >= fin
+        fin = s.a + s.nuevo
+    }
+    assert fin <= total - 33 * 512
+    let .Some(q) = reparto(o, total, false) else { assert false; return }
+    for s in q { assert s.desde == s.a && s.largo == s.nuevo }
+}
+
+test "si no cabe, no hay reparto" {
+    assert reparto(portatil(), 240_000_000_000, true) is .None
+    assert reparto(disco(1, 0, []), 240_000_000_000, true) is .None
+    assert minimo(portatil()) <= 250_059_350_016
+}
+
+test "nunca se ofrece borrar un disco delicado" {
+    let o = portatil()
+    let bueno = disco(5, 500_107_862_016, [])
+    assert no_sirve(o, bueno) is .None
+    assert no_sirve(o, o) is .Some(_)
+    let sis = disco(5, 500_107_862_016, [])
+    sis.de_sistema = true
+    assert no_sirve(o, sis) is .Some(_)
+    // La pieza de un espacio de almacenamiento parece un disco suelto y corriente.
+    assert no_sirve(o, disco(5, 500_107_862_016, [parte(17_408, 16_759_808, .Reservada, ""), parte(16_777_216, 500_091_060_224, .Grupo, "")])) is .Some(_)
+    let espacio = disco(5, 500_107_862_016, [])
+    espacio.bus = trasvase.fisico.BUS_ESPACIO
+    assert no_sirve(o, espacio) is .Some(_)
+    let mudo = disco(5, 500_107_862_016, [])
+    mudo.legible = false
+    assert no_sirve(o, mudo) is .Some(_)
+    let otro_sector = disco(5, 500_107_862_016, [])
+    otro_sector.sector = 4096
+    assert no_sirve(o, otro_sector) is .Some(_)
+    assert no_sirve(o, disco(5, 128_000_000_000, [])) is .Some(_)
+    assert no_sirve(o, disco(5, 0, [])) is .Some(_)
+}
+
+test "los identificadores se cambian enteros y sólo los que tocan" {
+    let viejo: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let nuevo: [u8; 16] = [0xAA; 16]
+    let d: Vec<u8> = Vec.filled(40, 0)
+    for i in 0..16u64 { d[8 + i] = viejo[i] }
+    d[30] = 1
+    d[31] = 2
+    assert trasvase.arranque.cambiar(mut d, [trasvase.arranque.Cambio { de: viejo, a: nuevo }]) == 1
+    assert d[7] == 0 && d[8] == 0xAA && d[23] == 0xAA && d[24] == 0 && d[30] == 1 && d[31] == 2
+}
+
+test "la ficha de recuperación pasa al disco nuevo" {
+    let viejo: [u8; 16] = [0x11; 16]
+    let nuevo: [u8; 16] = [0x22; 16]
+    let c = trasvase.arranque.Cambio { de: viejo, a: nuevo }
+    let s = trasvase.arranque.recuperacion("<W offset=\"100\" guid=\"{11111111-1111-1111-1111-111111111111}\"/><O offset=\"0\"/><X offset=\"200\"/>", c, [(100, 200), (200, 300)])
+    assert s == "<W offset=\"200\" guid=\"{22222222-2222-2222-2222-222222222222}\"/><O offset=\"0\"/><X offset=\"300\"/>"
+}

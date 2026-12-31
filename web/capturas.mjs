@@ -35,6 +35,11 @@ await Promise.all([
     await p.mouse.click(450, 150); await p.keyboard.type('C:\\Usuarios\\Lucía\\Vídeos'); await p.waitForTimeout(400);
     await guarda(p, 'mudar', 2160);
   })(),
+  (async () => {
+    const p = await pagina(W, H, 2); await ir(p, 254);
+    await p.mouse.click(1000, 275); await p.waitForTimeout(400); await p.mouse.click(345, 542); await p.waitForTimeout(600);
+    await guarda(p, 'clonar', 2160); await guarda(p, 'clonar-movil', 1200, false, { x: 262, y: 440, width: 440, height: 140 });
+  })(),
   (async () => { const p = await pagina(1200, 630, 1); await ir(p, 152); await p.mouse.click(1120, 47); await p.waitForTimeout(4200); await guarda(p, 'og', 1200, true); })(),
 ]);
 await nav.close();

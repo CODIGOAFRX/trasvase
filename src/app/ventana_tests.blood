@@ -1,0 +1,145 @@
+namespace trasvase.ventana
+
+fn largo() -> str {
+    let s = "Una carpeta con un nombre absurdamente largo 🩸 日本語 "
+    while s.len() < 300 { s.push("ñandú_sin_espacios_") }
+    s
+}
+
+fn volumen(letra: str, total: u64, libre: u64) -> trasvase.discos.Volumen {
+    trasvase.discos.Volumen {
+        letra: letra.clone(), nombre: if letra == "D" { largo() } else { "" }, sistema: "NTFS", total, libre, extraible: false, red: false, nube: letra == "G", disco: .Some(1)
+        modelo: largo(), bus: .Nvme, giratorio: letra == "D"
+        salud: trasvase.discos.Salud { temperatura: .Some(99), desgaste: .Some(255), horas: .Some(1), escrito: .Some(std.u64.MAX), aviso: true }
+    }
+}
+
+fn mudanza(s: trasvase.mudanza.Situacion, i: u64) -> trasvase.taller.Fila {
+    trasvase.taller.Fila { m: trasvase.mudanza.Mudanza { origen: "C:\\${largo()}${i}", destino: "D:\\x${i}", bytes: if i == 0 { 0 } else { std.u64.MAX / 4 }, archivos: 0, fecha: 0, devuelta: false }, situacion: s }
+}
+
+fn fea() -> App {
+    let s = App { usuario: "C:\\Users\\x" }
+    s.volumenes = [volumen("C", 1000, 0), volumen("D", std.u64.MAX, 5), volumen("G", 0, 0), volumen("X", 100, 100)]
+    s.velocidades = [trasvase.taller.Velocidad { letra: "C", medida: .Some(trasvase.velocidad.Medida { lee: std.u64.MAX, escribe: 0, salteado: 1 }), fallo: "" }, trasvase.taller.Velocidad { letra: "D", medida: .None, fallo: largo() }]
+    s.ruta = "C:\\"
+    s.pesos_de = "C:\\"
+    for i in 0..300u64 { s.pesos.push(trasvase.arbol.Peso { nombre: "${largo()}${i}", bytes: if i == 0 { 1 } else { 0 }, archivos: std.u64.MAX, carpeta: i % 2 == 0, enlace: i % 5 == 0, cerrada: i % 3 == 0 }) }
+    s.filas = [mudanza(.AMedias, 0), mudanza(.Enlazada, 1), mudanza(.Liberada, 2), mudanza(.Rota, 3), mudanza(.SinEnlace, 4), mudanza(.Devuelta, 5)]
+    s.confirmando = s.filas[1].m.origen.clone()
+    s.forzable = s.filas[1].m.origen.clone()
+    s.forzable_n = 9
+    s.selector = .Some(.De)
+    s.sel_ruta = "C:\\"
+    for i in 0..500u64 { s.sel_carpetas.push("${largo()}${i}") }
+    s.aviso = largo()
+    s.aviso_bien = false
+    s.nueva = true
+    s.mu_de = "C:\\${largo()}"
+    s.mu_a = "D:\\x"
+    s.guardados = [Guardado { ruta: "C:\\${largo()}".trim(), pesos: [trasvase.arbol.Peso { nombre: "x", bytes: std.u64.MAX / 2, archivos: 1, carpeta: true, enlace: false, cerrada: false }] }]
+    s.foto.fase = .Trabajando
+    s.foto.celdas = [0, 1, 2, 3, 4, 5, 6, 7]
+    s.foto.n_problemas = 5000
+    for i in 0..200u64 { s.foto.problemas.push(trasvase.copia.Problema { rel: "${largo()}${i}", estado: (4 + i % 3).to_u8(), codigo: 5, tam: std.u64.MAX }) }
+    s
+}
+
+fn pinta(s: App, w: f32, h: f32) {
+    let e = ui.Scene.open<Msg>(4096, w, h)
+    let sh = ui.FakeShell {}
+    let _ = e.step_with(s, mut sh, ui.OutlineText {}, dibujar)
+    let _ = e.step_with(s, mut sh, ui.OutlineText {}, dibujar)
+}
+
+test "las cinco pantallas aguantan datos feos en varios tamaños" {
+    let s = fea()
+    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas] {
+        s.pagina = p
+        s.foto_de = p
+        pinta(s, 1120.0, 640.0)
+        pinta(s, 2560.0, 1440.0)
+        pinta(s, 300.0, 200.0)
+    }
+}
+
+test "las cinco pantallas aguantan no tener nada" {
+    let s = App {}
+    for p in [Pagina.Discos, Pagina.Espacio, Pagina.Comparar, Pagina.Trasvases, Pagina.Mudanzas] {
+        s.pagina = p
+        pinta(s, 1120.0, 640.0)
+    }
+}
+
+test "cada fase del trabajo tiene su mensaje" {
+    let s = fea()
+    s.pagina = .Trasvases
+    s.foto_de = .Trasvases
+    for f in [trasvase.copia.Fase.Contando, trasvase.copia.Fase.Terminado, trasvase.copia.Fase.Cancelado, trasvase.copia.Fase.SinSitio { faltan: 9 }, trasvase.copia.Fase.SinOrigen { codigo: 3 }] {
+        s.foto.fase = f
+        pinta(s, 1280.0, 820.0)
+    }
+}
+
+test "los números se leen en español" {
+    assert trasvase.texto.miles(0) == "0"
+    assert trasvase.texto.miles(1000) == "1.000"
+    assert trasvase.texto.miles(1_234_567) == "1.234.567"
+    assert trasvase.texto.peso(1) == "1 byte"
+    assert trasvase.texto.peso(1023) == "1023 bytes"
+    assert trasvase.texto.peso(1_610_612_736) == "1,5 GB"
+    assert trasvase.texto.peso(499_999_999_999) == "466 GB"
+    assert trasvase.texto.dia(1_798_711_530) == "31 dic"
+    assert trasvase.texto.dia(951_782_400) == "29 feb"
+    assert trasvase.texto.duracion(108) == "1 min 48 s"
+    assert trasvase.texto.recortar("C:\\Usuarios\\ñandú\\Fotos del verano", 16).ends_with("el verano")
+}
+
+test "nunca dice 100 % antes de terminar" {
+    let f = Foto { fase: .Trabajando, hechos: 100, por_hacer: 100 }
+    assert f.tanto() == 99
+    f.fase = .Terminado
+    assert f.tanto() == 100
+}
+
+test "un archivo que falta entre mil se ve en el mapa" {
+    let m = trasvase.copia.Marcha { fase: .Terminado }
+    m.estados = Vec.filled(500_000, trasvase.copia.IDENTICO)
+    m.estados[321_456] = trasvase.copia.FALTA
+    let f = Foto {}
+    f.tomar(m, 0, false, 0)
+    let rojas: u64 = 0
+    for c in f.celdas { if c == trasvase.copia.FALTA { rojas += 1 } }
+    assert f.celdas.len() == CELDAS
+    assert rojas == 1
+}
+
+fn pulsa(mut s: App, msg: Msg) needs { trasvase.win.Sys } {
+    let b = std.sync.Shared.new_mutex(trasvase.taller.Buzon {})
+    let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
+    let c = ui.Cmds.new<Msg>()
+    atender(mut s, msg.clone(), b, t, trasvase.copia.Mando.nuevo(), 0, mut c)
+    std.sync.Shared.release_mutex(move b)
+    std.sync.Shared.release_mutex(move t)
+}
+
+test "forzar el borrado sólo vale para la carpeta que se comprobó" {
+    provide { trasvase.win.Sys } {
+        let s = App { forzable: "C:\\a", forzable_n: 9 }
+        let otra = trasvase.mudanza.Mudanza { origen: "C:\\b", destino: "D:\\b", bytes: 1, archivos: 1, fecha: 0, devuelta: false }
+        pulsa(mut s, .Liberar { m: otra.clone(), forzar: true })
+        assert s.moviendo == .Some(trasvase.taller.Orden.Liberar { m: otra, forzar: false })
+    }
+}
+
+test "arreglar usa las carpetas comparadas aunque se giren los campos" {
+    provide { trasvase.win.Sys } {
+        let s = App { de: "C:\\a", a: "D:\\a" }
+        s.foto.de = "C:\\a"
+        s.foto.a = "D:\\a"
+        pulsa(mut s, .Girar)
+        assert s.de == "D:\\a"
+        pulsa(mut s, .Arreglar { reemplazar: true })
+        assert s.moviendo == .Some(trasvase.taller.Orden.Copiar { de: "C:\\a", a: "D:\\a", reemplazar: true })
+    }
+}

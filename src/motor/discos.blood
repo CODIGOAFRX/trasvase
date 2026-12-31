@@ -1,0 +1,148 @@
+/// Discos físicos y volúmenes: qué son, cuánto les queda y cómo están de salud.
+namespace trasvase.discos
+
+@derive(Copy, Eq) pub enum Bus { Nvme, Sata, Usb, Otro }
+
+/// Lo que el propio disco cuenta de sí mismo. Sin administrador, sólo NVMe da el desgaste.
+@derive(Copy, Eq)
+pub struct Salud {
+    temperatura: Option<i64>
+    desgaste: Option<u64>
+    horas: Option<u64>
+    escrito: Option<u64>
+    aviso: bool
+}
+
+@derive(Eq)
+pub struct Volumen {
+    letra: str
+    nombre: str
+    sistema: str
+    total: u64
+    libre: u64
+    extraible: bool
+    red: bool
+    /// Google Drive monta una unidad que en realidad vive dentro de otro disco.
+    nube: bool
+    disco: Option<u32>
+    modelo: str
+    bus: Bus
+    giratorio: bool
+    salud: Salud
+}
+
+priv const CTL_NUMERO: u32 = 0x2D_1080
+priv const CTL_PROPIEDAD: u32 = 0x2D_1400
+
+pub fn listar() -> Vec<Volumen> needs { trasvase.win.Sys } {
+    let mascara = trasvase.win.Sys.unidades()
+    let out: Vec<Volumen> = []
+    for i in 0..26u32 {
+        if (mascara >> i) & 1 == 1 {
+            let c: u8 = 'A' + i.to_u8()
+            let letra = std.text.from_utf8_slice([c]) catch { std.Malformed { .. } => "?" }
+            if leer(letra) is .Some(v) { out.push(v.clone()) }
+        }
+    }
+    out
+}
+
+/// Un volumen, o `None` si la unidad está vacía (un lector sin tarjeta, por ejemplo).
+pub fn leer(letra: str) -> Option<Volumen> needs { trasvase.win.Sys } {
+    let raiz = std.sys.utf8_to_utf16_nul("${letra}:\\")
+    let tipo = trasvase.win.Sys.tipo_unidad(raiz)
+    if tipo < 2 || tipo == 5 { return .None }
+    let libre_u: u64 = 0
+    let total: u64 = 0
+    let libre: u64 = 0
+    if trasvase.win.Sys.espacio(raiz, mut libre_u, mut total, mut libre) == 0 { return .None }
+    let nombre: Vec<u16> = Vec.filled(261, 0)
+    let sistema: Vec<u16> = Vec.filled(64, 0)
+    let a: u32 = 0
+    let b: u32 = 0
+    let c: u32 = 0
+    let _ = trasvase.win.Sys.info_volumen(raiz, mut nombre, 261, mut a, mut b, mut c, mut sistema, 64)
+    let v = Volumen {
+        letra: letra.clone(), nombre: trasvase.win.texto(nombre), sistema: trasvase.win.texto(sistema)
+        total, libre: libre_u, extraible: tipo == 2, red: tipo == 4, nube: trasvase.win.texto(nombre).contains("Google Drive"), disco: .None, modelo: "", bus: .Otro, giratorio: false
+        salud: Salud { temperatura: .None, desgaste: .None, horas: .None, escrito: .None, aviso: false }
+    }
+    if tipo != 4 && !v.nube { completar(mut v) }
+    .Some(v)
+}
+
+priv fn abrir_consulta(ruta: str) -> Option<u64> needs { trasvase.win.Sys } {
+    let h = trasvase.win.Sys.abrir(std.sys.utf8_to_utf16_nul(ruta), 0, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, 0, 0)
+    if h == trasvase.win.SIN_HANDLE { .None } else { .Some(h) }
+}
+
+priv fn completar(mut v: Volumen) needs { trasvase.win.Sys } {
+    let .Some(h) = abrir_consulta("\\\\.\\${v.letra}:") else { return }
+    let vacio: Vec<u8> = Vec.filled(4, 0)
+    let sal: Vec<u8> = Vec.filled(1024, 0)
+    let n: u32 = 0
+    if trasvase.win.Sys.control(h, CTL_NUMERO, vacio, 0, mut sal, 12, mut n, .None) != 0 {
+        v.disco = .Some(trasvase.win.u32_en(sal, 4))
+    }
+    let _ = trasvase.win.Sys.cerrar(h)
+    let .Some(num) = v.disco else { return }
+    let .Some(d) = abrir_consulta("\\\\.\\PhysicalDrive${num}") else { return }
+    if propiedad(d, 0, mut sal) >= 36 {
+        v.modelo = limpiar(cadena(sal, trasvase.win.u32_en(sal, 12)), cadena(sal, trasvase.win.u32_en(sal, 16)))
+        v.bus = match trasvase.win.u32_en(sal, 28) { 17 => .Nvme, 11 | 3 | 2 | 8 => .Sata, 7 => .Usb, _ => .Otro }
+    }
+    if propiedad(d, 7, mut sal) >= 9 { v.giratorio = sal[8] != 0 }
+    if propiedad(d, 52, mut sal) >= 28 && trasvase.win.u16_en(sal, 12) > 0 {
+        v.salud.temperatura = grados(trasvase.win.u16_en(sal, 26).to_i64())
+    }
+    if v.bus is .Nvme { nvme(d, mut v.salud) }
+    let _ = trasvase.win.Sys.cerrar(d)
+}
+
+/// Un disco que contesta 0 o un disparate no está diciendo su temperatura.
+priv fn grados(t: i64) -> Option<i64> { if t > 0 && t < 120 { .Some(t) } else { .None } }
+
+priv fn propiedad(h: u64, id: u32, mut sal: Vec<u8>) -> u32 needs { trasvase.win.Sys } {
+    let ent: Vec<u8> = Vec.filled(12, 0)
+    trasvase.win.poner_u32(mut ent, 0, id)
+    let n: u32 = 0
+    if trasvase.win.Sys.control(h, CTL_PROPIEDAD, ent, 12, mut sal, 1024, mut n, .None) == 0 { 0 } else { n }
+}
+
+/// Registro de salud 02h de NVMe, pedido por la vía que no exige administrador.
+priv fn nvme(h: u64, mut s: Salud) needs { trasvase.win.Sys } {
+    let buf: Vec<u8> = Vec.filled(560, 0)
+    trasvase.win.poner_u32(mut buf, 0, 50)
+    trasvase.win.poner_u32(mut buf, 8, 3)
+    trasvase.win.poner_u32(mut buf, 12, 2)
+    trasvase.win.poner_u32(mut buf, 16, 2)
+    trasvase.win.poner_u32(mut buf, 24, 40)
+    trasvase.win.poner_u32(mut buf, 28, 512)
+    let sal: Vec<u8> = Vec.filled(560, 0)
+    let n: u32 = 0
+    if trasvase.win.Sys.control(h, CTL_PROPIEDAD, buf, 560, mut sal, 560, mut n, .None) == 0 { return }
+    let b: u64 = 48
+    let kelvin = trasvase.win.u16_en(sal, b + 1).to_i64()
+    if kelvin == 0 { return }
+    s.temperatura = grados(kelvin - 273)
+    s.desgaste = .Some(sal[b + 5].to_u64())
+    s.escrito = .Some(trasvase.win.u64_en(sal, b + 48) * 512_000)
+    s.horas = .Some(trasvase.win.u64_en(sal, b + 128))
+    s.aviso = sal[b] != 0
+}
+
+priv fn cadena(b: [u8], desde: u32) -> str {
+    let i = desde.to_u64()
+    if i == 0 || i >= b.len() { return "" }
+    let j = i
+    while j < b.len() && b[j] != 0 { j += 1 }
+    std.text.from_utf8_slice(b[i..j]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn limpiar(marca: str, modelo: str) -> str {
+    let m = marca.trim()
+    let n = modelo.trim()
+    let s = if m.is_empty() || n.starts_with(m) { n } else { "${m} ${n}" }
+    while s.contains("  ") { s = s.replace("  ", " ") }
+    s
+}

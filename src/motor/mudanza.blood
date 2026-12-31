@@ -1,0 +1,249 @@
+/// Mudar una carpeta a otro disco sin que los programas lo noten: se copia, se comprueba,
+/// se aparta el original y en su ruta queda una unión hacia el sitio nuevo.
+/// El original no se borra hasta que la persona lo pide.
+namespace trasvase.mudanza
+
+@derive(Eq, std.Json)
+pub struct Mudanza { origen: str, destino: str, bytes: u64, archivos: u64, fecha: i64, devuelta: bool }
+
+@derive(Eq, std.Json)
+pub struct Diario { mudanzas: Vec<Mudanza> }
+
+/// Cómo está una mudanza de verdad. Se mira en el disco cada vez: el diario sólo dice qué buscar.
+@derive(Copy, Eq)
+pub enum Situacion {
+    /// La copia no llegó a terminar. El original sigue en su sitio.
+    AMedias
+    /// Funciona desde el disco nuevo y el original sigue guardado al lado.
+    Enlazada
+    /// Funciona desde el disco nuevo y el original ya se borró.
+    Liberada
+    /// La ruta lleva a un sitio que no está: falta el disco o alguien movió la carpeta.
+    Rota
+    /// Se cortó justo entre apartar el original y crear el enlace.
+    SinEnlace
+    /// Ha vuelto a su sitio.
+    Devuelta
+}
+
+pub enum Desenlace { Bien, ConProblemas, Cancelado, No { motivo: str } }
+
+pub const APARTADA: str = ".trasvase-original"
+
+pub fn apartada(m: Mudanza) -> str { "${m.origen}${APARTADA}" }
+
+fn existe(ruta: str) -> bool needs { trasvase.win.Sys } {
+    trasvase.win.Sys.atributos(trasvase.win.ancha(ruta)) != trasvase.win.ATR_INVALIDO
+}
+
+pub fn situacion(m: Mudanza) -> Situacion needs { trasvase.win.Sys } {
+    if trasvase.enlace.destino(m.origen) is .Some(d) {
+        if trasvase.copia.clave(d) != trasvase.copia.clave(m.destino) || !existe(m.destino) { return .Rota }
+        return if existe(apartada(m)) { .Enlazada } else { .Liberada }
+    }
+    if existe(m.origen) { return if m.devuelta { .Devuelta } else { .AMedias } }
+    if existe(apartada(m)) { return .SinEnlace }
+    .Rota
+}
+
+priv const INTOCABLES: [str; 11] = [
+    ":\\windows", ":\\program files", ":\\program files (x86)", ":\\programdata", ":\\users", ":\\usuarios",
+    ":\\recovery", ":\\system volume information", ":\\$$recycle.bin", ":\\boot", ":\\efi",
+]
+priv const INTOCABLES_USUARIO: [str; 9] = [
+    "", "\\appdata", "\\appdata\\local", "\\appdata\\roaming", "\\appdata\\locallow", "\\appdata\\local\\microsoft",
+    "\\appdata\\local\\packages", "\\appdata\\roaming\\microsoft", "\\appdata\\local\\temp",
+]
+
+fn de_windows(o: str) -> bool { o.len() > 1 && (o[1..o.len()] == ":\\windows" || o[1..o.len()].starts_with(":\\windows\\")) }
+
+/// Carpetas que Windows o el usuario necesitan justo donde están.
+pub fn intocable(ruta: str, usuario: str) -> bool {
+    let o = trasvase.copia.clave(ruta)
+    if o.len() <= 3 || de_windows(o) { return true }
+    for x in INTOCABLES { if o[1..o.len()] == x { return true } }
+    for x in INTOCABLES_USUARIO { if o == "${trasvase.copia.clave(usuario)}${x}" { return true } }
+    false
+}
+
+/// Por qué no se puede mudar esta carpeta a ese sitio, o `None` si se puede.
+pub fn impedimento(origen: str, destino: str, usuario: str) -> Option<str> needs { trasvase.win.Sys } {
+    let o = trasvase.copia.clave(origen)
+    let d = trasvase.copia.clave(destino)
+    if o.len() <= 3 { return .Some("Un disco entero no se muda: elige una carpeta de dentro.") }
+    if d.len() <= 3 { return .Some("Elige una carpeta de destino, no el disco entero.") }
+    if d == o || d.starts_with("${o}\\") { return .Some("El destino está dentro de la carpeta que quieres mudar.") }
+    if o.byte(0) == d.byte(0) { return .Some("El destino está en el mismo disco: no ganarías espacio.") }
+    if de_windows(o) { return .Some("Windows no arrancaría si se muda esta carpeta.") }
+    if intocable(origen, usuario) { return .Some("Esta carpeta no se puede mudar entera. Entra y muda las que más ocupen.") }
+    if trasvase.enlace.destino(origen) is .Some(ya) { return .Some("Esta carpeta ya está enlazada a ${ya}.") }
+    let raiz = std.sys.utf8_to_utf16_nul("${destino[0..3]}")
+    if trasvase.win.Sys.tipo_unidad(raiz) == 4 { return .Some("Un enlace no puede llevar a una unidad de red.") }
+    .None
+}
+
+fn renombrar(de: str, a: str) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    if trasvase.win.Sys.mover(trasvase.win.ancha(de), trasvase.win.ancha(a), 0) == 0 {
+        fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: de.clone() }
+    }
+}
+
+fn motivo(codigo: u32, ruta: str) -> str {
+    if codigo == 5 {
+        "Windows no deja mover ${trasvase.win.nombre(ruta)}: la está usando algún programa o hace falta abrir Trasvase como administrador. Lo copiado no se pierde."
+    } else if codigo == 32 {
+        "Hay algún programa usando ${trasvase.win.nombre(ruta)}. Ciérralo y vuelve a intentarlo: lo copiado no se pierde."
+    } else {
+        "${trasvase.win.explicar(codigo)}: ${ruta}"
+    }
+}
+
+/// ¿Hay algo ya en el destino? Lo que no haya puesto Trasvase no se toca.
+pub fn destino_ocupado(destino: str) -> bool needs { trasvase.win.Sys } {
+    if !existe(destino) { return false }
+    let v = try { trasvase.arbol.listar(destino)? } catch { trasvase.win.Fallo { .. } => return true }
+    v.len() > 0
+}
+
+/// Muda la carpeta. Si algo falla en cualquier paso, el original queda donde estaba.
+/// `seguir` dice que lo que haya en el destino es de una mudanza anterior de esta misma carpeta.
+pub fn mudar(x: Mudanza, seguir: bool, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, hilos: u64) -> Desenlace needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks } {
+    let guardada = apartada(x)
+    if existe(guardada) { return .No { motivo: "Ya hay un original guardado en ${guardada}. Libera ese espacio o devuélvelo antes." } }
+    if !seguir && destino_ocupado(x.destino) { return .No { motivo: "En ${x.destino} ya hay cosas y no quiero mezclarlas. Elige otra carpeta." } }
+    let bien = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: x.origen.clone(), a: x.destino.clone(), reemplazar: true }, m, t, hilos)
+    if m.cancelado() { return .Cancelado }
+    if !bien { return .ConProblemas }
+    try {
+        renombrar(x.origen, guardada)?
+        // Ya nadie puede escribir en ella: si algo cambió mientras se copiaba, se ve ahora.
+        // Va en un tablón aparte para que en pantalla siga la comprobación a fondo.
+        let repaso = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
+        let quieta = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: guardada.clone(), a: x.destino.clone(), solo_mirar: true, a_fondo: false }, m, repaso, hilos)
+        std.sync.Shared.release_mutex(move repaso)
+        let al_dia = quieta || (!m.cancelado() && trasvase.copia.ejecutar(trasvase.copia.Tarea { de: guardada.clone(), a: x.destino.clone(), reemplazar: true }, m, t, hilos))
+        if !al_dia {
+            renombrar(guardada, x.origen)?
+            return if m.cancelado() { .Cancelado } else { .ConProblemas }
+        }
+        try { trasvase.enlace.crear(x.origen, x.destino)? } catch {
+            trasvase.win.Fallo { codigo, ruta } => {
+                renombrar(guardada, x.origen)?
+                return .No { motivo: motivo(codigo, ruta) }
+            }
+        }
+        .Bien
+    } catch { trasvase.win.Fallo { codigo, ruta } => .No { motivo: motivo(codigo, ruta) } }
+}
+
+/// Termina una mudanza que se cortó entre apartar el original y enlazar: lo devuelve a su nombre.
+pub fn recuperar(x: Mudanza) -> Desenlace needs { trasvase.win.Sys } {
+    try {
+        renombrar(apartada(x), x.origen)?
+        .Bien
+    } catch { trasvase.win.Fallo { codigo, ruta } => .No { motivo: motivo(codigo, ruta) } }
+}
+
+/// Borra el original guardado. Antes vuelve a mirar que en el disco nuevo no falte nada.
+pub fn liberar(x: Mudanza, forzar: bool, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, hilos: u64) -> Desenlace needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks } {
+    if !(situacion(x) is .Enlazada) { return .No { motivo: "El enlace no está bien: no borro el original." } }
+    let vieja = apartada(x)
+    let _ = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: vieja.clone(), a: x.destino.clone(), solo_mirar: true, a_fondo: false }, m, t, hilos)
+    if m.cancelado() { return .Cancelado }
+    let (faltan, fallos) = std.sync.Shared.with_mutex(t) { mut y => (y.cuenta[4], y.cuenta[6]) }
+    if fallos > 0 { return .ConProblemas }
+    if faltan > 0 && !forzar { return .ConProblemas }
+    borrar_arbol(vieja, m)
+}
+
+/// Borra una carpeta entera sin entrar en los enlaces que tenga dentro.
+pub fn borrar_arbol(ruta: str, m: trasvase.copia.Mando) -> Desenlace needs { trasvase.win.Sys, std.tasks.Tasks } {
+    let visto = trasvase.arbol.recorrer(ruta, { (_n: u64, _b: u64) -> bool => !m.cancelado() })
+    let .Some(a) = visto else { return .Cancelado }
+    let resto: u64 = 0
+    let ultimo: u32 = 0
+    for e in a.enlaces {
+        let w = trasvase.win.ancha(trasvase.win.unir(ruta, e.rel))
+        let ok = if e.carpeta { trasvase.win.Sys.quitar_carpeta(w) } else { trasvase.win.Sys.borrar(w) }
+        if ok == 0 {
+            ultimo = trasvase.win.Sys.ultimo_error()
+            resto += 1
+        }
+    }
+    for f in a.archivos {
+        let w = trasvase.win.ancha(trasvase.win.unir(ruta, f.rel))
+        if f.atr & trasvase.win.ATR_SOLO_LECTURA != 0 { let _ = trasvase.win.Sys.poner_atributos(w, trasvase.win.ATR_NORMAL) }
+        if trasvase.win.Sys.borrar(w) == 0 {
+            ultimo = trasvase.win.Sys.ultimo_error()
+            resto += 1
+        }
+    }
+    let i = a.carpetas.len()
+    while i > 0 {
+        i -= 1
+        let w = trasvase.win.ancha(trasvase.win.unir(ruta, a.carpetas[i].rel))
+        if a.carpetas[i].atr & trasvase.win.ATR_SOLO_LECTURA != 0 { let _ = trasvase.win.Sys.poner_atributos(w, trasvase.win.ATR_NORMAL) }
+        let _ = trasvase.win.Sys.quitar_carpeta(w)
+    }
+    if trasvase.win.Sys.quitar_carpeta(trasvase.win.ancha(ruta)) == 0 && resto == 0 {
+        ultimo = trasvase.win.Sys.ultimo_error()
+        resto = 1
+    }
+    if resto == 0 { .Bien } else { .No { motivo: "Han quedado ${resto} elementos sin borrar. ${trasvase.win.explicar(ultimo)}." } }
+}
+
+/// Trae la carpeta de vuelta a su sitio, con los cambios hechos desde que se mudó.
+/// La del otro disco se queda: borrarla es decisión de la persona.
+pub fn devolver(x: Mudanza, m: trasvase.copia.Mando, t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, hilos: u64) -> Desenlace needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks } {
+    match situacion(x) {
+        .Enlazada | .Liberada => ()
+        .SinEnlace => return recuperar(x)
+        _ => return .No { motivo: "No encuentro ${x.destino}. Conecta ese disco y vuelve a intentarlo." }
+    }
+    let base = apartada(x)
+    let bien = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: x.destino.clone(), a: base.clone(), reemplazar: true }, m, t, hilos)
+    if m.cancelado() { return .Cancelado }
+    if !bien { return .ConProblemas }
+    try {
+        trasvase.enlace.quitar(x.origen)?
+        try { renombrar(base, x.origen)? } catch {
+            trasvase.win.Fallo { codigo, ruta } => {
+                trasvase.enlace.crear(x.origen, x.destino)?
+                return .No { motivo: motivo(codigo, ruta) }
+            }
+        }
+        .Bien
+    } catch { trasvase.win.Fallo { codigo, ruta } => .No { motivo: motivo(codigo, ruta) } }
+}
+
+/// Para lo que ya se movió a mano: crea en la ruta antigua un enlace al sitio nuevo.
+pub fn enlazar_movida(antigua: str, nueva: str) -> Desenlace needs { trasvase.win.Sys } {
+    if !existe(nueva) { return .No { motivo: "No existe ${nueva}." } }
+    if antigua.len() <= 3 { return .No { motivo: "Escribe la ruta completa que tenía antes la carpeta." } }
+    try {
+        if existe(antigua) {
+            // Muchos programas recrean su carpeta vacía al no encontrarla. Con algo dentro no se toca.
+            if trasvase.enlace.destino(antigua) is .Some(d) { return .No { motivo: "Esa ruta ya lleva a ${d}." } }
+            if trasvase.arbol.listar(antigua)?.len() > 0 { return .No { motivo: "En ${antigua} hay cosas. Compáralas antes con las del disco nuevo." } }
+            if trasvase.win.Sys.quitar_carpeta(trasvase.win.ancha(antigua)) == 0 {
+                fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: antigua.clone() }
+            }
+        }
+        if trasvase.win.padre(antigua) is .Some(p) { trasvase.copia.asegurar_carpeta(p)? }
+        trasvase.enlace.crear(antigua, nueva)?
+        .Bien
+    } catch { trasvase.win.Fallo { codigo, ruta } => .No { motivo: motivo(codigo, ruta) } }
+}
+
+/// El diario, o `None` si existe pero no se entiende: entonces no se puede escribir encima.
+pub fn leer_diario(ruta: str) -> Option<Diario> needs { std.sys.Fs } {
+    let hay = std.sys.Fs.exists(ruta) catch { std.sys.IoError { .. } => return .None }
+    if !hay { return .Some(Diario { mudanzas: [] }) }
+    try { .Some(std.json.decode<Diario>(std.sys.Fs.read_text(ruta)?)?) } catch { _ => .None }
+}
+
+/// Lo escribe entero en un archivo nuevo y lo cambia de golpe: nunca queda a medias.
+pub fn guardar_diario(ruta: str, d: Diario) needs { std.sys.Fs, trasvase.win.Sys } fails { std.sys.IoError, trasvase.win.Fallo } {
+    if trasvase.win.padre(ruta) is .Some(p) { trasvase.copia.asegurar_carpeta(p)? }
+    std.sys.Fs.write_atomic(ruta.replace("\\", "/"), std.bytes.of_str(std.json.encode(d)))?
+}

@@ -1,0 +1,370 @@
+/// Los dos hilos que trabajan mientras la ventana sigue respondiendo: uno mira (discos y
+/// tamaños) y otro mueve (comparar, copiar, mudar). Se hablan por un buzón común.
+namespace trasvase.taller
+
+@derive(Eq)
+pub enum Orden {
+    Discos
+    Pesar { ruta: str }
+    Medir { letra: str }
+    Enlazar { antigua: str, nueva: str }
+    Comparar { de: str, a: str, a_fondo: bool }
+    Copiar { de: str, a: str, reemplazar: bool }
+    Mudar { m: trasvase.mudanza.Mudanza }
+    Liberar { m: trasvase.mudanza.Mudanza, forzar: bool }
+    Devolver { m: trasvase.mudanza.Mudanza }
+    Olvidar { m: trasvase.mudanza.Mudanza }
+    Abrir { ruta: str }
+}
+
+@derive(Eq) pub struct Velocidad { letra: str, medida: Option<trasvase.velocidad.Medida>, fallo: str }
+@derive(Eq) pub struct Fila { m: trasvase.mudanza.Mudanza, situacion: trasvase.mudanza.Situacion }
+
+pub struct Buzon {
+    para_mirar: Vec<Orden> = []
+    para_mover: Vec<Orden> = []
+    cerrar: bool = false
+    /// Cambia cada vez que hay algo nuevo que enseñar.
+    rev: u64 = 1
+    volumenes: Vec<trasvase.discos.Volumen> = []
+    midiendo: str = ""
+    velocidades: Vec<Velocidad> = []
+    pesando: str = ""
+    vuelta: u64 = 0
+    pesos: Vec<trasvase.arbol.Peso> = []
+    pesos_de: str = ""
+    pesos_fallo: str = ""
+    vistos: u64 = 0
+    bytes: u64 = 0
+    moviendo: Option<Orden> = .None
+    aviso: str = ""
+    aviso_bien: bool = true
+    filas: Vec<Fila> = []
+    /// La mudanza que no se liberó porque en el destino faltan archivos, y cuántos.
+    /// Sólo esa se puede forzar.
+    forzable: str = ""
+    forzable_n: u64 = 0
+    /// Raíces de disco pesadas en los ratos libres.
+    raices: Vec<Raiz> = []
+}
+
+@derive(Eq) pub struct Raiz { ruta: str, pesos: Vec<trasvase.arbol.Peso> }
+
+pub fn pedir(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, o: Orden) {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        match o {
+            .Discos | .Medir { .. } | .Enlazar { .. } | .Olvidar { .. } | .Abrir { .. } => x.para_mirar.push(o.clone())
+            .Pesar { ruta } => {
+                // Sólo interesa la última carpeta pedida: lo anterior se abandona.
+                x.vuelta += 1
+                x.pesando = ruta.clone()
+                x.vistos = 0
+                x.bytes = 0
+                x.pesos_fallo = ""
+                x.para_mirar.push(o.clone())
+            }
+            _ => x.para_mover.push(o.clone())
+        }
+        x.rev += 1
+    }
+}
+
+fn siguiente(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, mover: bool) -> (Option<Orden>, bool) {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        if x.cerrar { return (Option<Orden>.None, true) }
+        if mover {
+            if x.para_mover.is_empty() { return (Option<Orden>.None, false) }
+            ((try x.para_mover.remove(0)).ok(), false)
+        } else {
+            if x.para_mirar.is_empty() { return (Option<Orden>.None, false) }
+            ((try x.para_mirar.remove(0)).ok(), false)
+        }
+    }
+}
+
+pub fn mirar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, diario: str, temporal: str) needs { trasvase.win.Sys, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let quieto: u64 = 0
+    refrescar(b, diario)
+    loop {
+        let (o, fin) = siguiente(b, false)
+        if fin { break }
+        match o {
+            .None => {
+                trasvase.win.Sys.dormir(20)
+                quieto += 1
+                if quieto == 40 { adelantar(b) }
+                if quieto >= 200 {
+                    quieto = 0
+                    refrescar(b, diario)
+                }
+            }
+            .Some(.Discos) => refrescar(b, diario)
+            .Some(.Pesar { ruta }) => pesar(b, ruta)
+            .Some(.Medir { letra }) => medir(b, letra, temporal)
+            .Some(.Enlazar { antigua, nueva }) => {
+                let r = trasvase.mudanza.enlazar_movida(antigua, nueva)
+                if r is .Bien {
+                    if apuntar(b, diario, trasvase.mudanza.Mudanza { origen: antigua.clone(), destino: nueva.clone(), bytes: 0, archivos: 0, fecha: ahora(), devuelta: false }) {
+                        avisar(b, true, "Enlazada. ${antigua} ya lleva a ${nueva}.")
+                    }
+                } else {
+                    contar(b, r, "")
+                }
+                refrescar(b, diario)
+            }
+            .Some(.Abrir { ruta }) => {
+                if trasvase.win.Sys.abrir_con_windows(.None, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(ruta), .None, .None, 1) <= 32 {
+                    avisar(b, false, "Windows no ha podido abrir ${ruta}.")
+                }
+            }
+            .Some(.Olvidar { m }) => {
+                olvidar(b, diario, m)
+                refrescar(b, diario)
+            }
+            _ => ()
+        }
+    }
+}
+
+fn ahora() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+fn refrescar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, diario: str) needs { trasvase.win.Sys, std.sys.Fs } {
+    let v = trasvase.discos.listar()
+    let filas: Vec<Fila> = []
+    let leido = trasvase.mudanza.leer_diario(diario)
+    let apuntadas: Vec<trasvase.mudanza.Mudanza> = match leido { .Some(d) => d.mudanzas.clone(), .None => [] }
+    for m in apuntadas { filas.push(Fila { m: m.clone(), situacion: trasvase.mudanza.situacion(m) }) }
+    std.sync.Shared.with_mutex(b) { mut x =>
+        if x.volumenes != v || x.filas != filas {
+            x.volumenes = v.clone()
+            x.filas = filas.clone()
+            x.rev += 1
+        }
+    }
+}
+
+fn pesar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, ruta: str) needs { trasvase.win.Sys, std.tasks.Tasks } {
+    let vuelta = std.sync.Shared.with_mutex(b) { mut x => x.vuelta }
+    let r = try trasvase.arbol.pesar(ruta, { (v: Vec<trasvase.arbol.Peso>, n: u64, by: u64) -> bool =>
+        std.sync.Shared.with_mutex(b) { mut x =>
+            if x.vuelta != vuelta || x.cerrar { return false }
+            x.pesos = v.clone()
+            trasvase.arbol.ordenar(mut x.pesos)
+            x.pesos_de = ruta.clone()
+            x.vistos = n
+            x.bytes = by
+            x.rev += 1
+            true
+        }
+    })
+    std.sync.Shared.with_mutex(b) { mut x =>
+        if x.vuelta != vuelta { return }
+        match r {
+            .Ok(.Some(v)) => {
+                x.pesos = v.clone()
+                x.pesos_de = ruta.clone()
+            }
+            .Ok(.None) => ()
+            .Err(f) => {
+                x.pesos = []
+                x.pesos_de = ruta.clone()
+                x.pesos_fallo = "${trasvase.win.explicar(f.codigo)}: ${f.ruta}"
+            }
+        }
+        x.pesando = ""
+        x.rev += 1
+    }
+}
+
+/// Pesa los discos locales cuando no hay nada mejor que hacer, para que al entrar ya esté.
+/// En cuanto la persona pide algo, lo deja; lo retomará en otro rato libre.
+fn adelantar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>) needs { trasvase.win.Sys, std.tasks.Tasks } {
+    let cual = std.sync.Shared.with_mutex(b) { mut x =>
+        if x.moviendo is .Some(_) { return "" }
+        for v in x.volumenes {
+            if v.nube || v.red || v.extraible { continue }
+            let r = "${v.letra}:\\"
+            let hecha = false
+            for y in x.raices { if y.ruta == r { hecha = true } }
+            if !hecha { return r }
+        }
+        ""
+    }
+    if cual.is_empty() { return }
+    let r = try trasvase.arbol.pesar(cual, { (_v: Vec<trasvase.arbol.Peso>, _n: u64, _by: u64) -> bool =>
+        std.sync.Shared.with_mutex(b) { mut x => !x.cerrar && x.para_mirar.is_empty() && x.para_mover.is_empty() && x.moviendo is .None }
+    })
+    if r is .Ok(.Some(v)) {
+        std.sync.Shared.with_mutex(b) { mut x =>
+            x.raices.push(Raiz { ruta: cual.clone(), pesos: v.clone() })
+            x.rev += 1
+        }
+    }
+}
+
+fn medir(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, letra: str, temporal: str) needs { trasvase.win.Sys, std.sys.Clock } {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        x.midiendo = letra.clone()
+        x.rev += 1
+    }
+    // En la raíz de C: no se puede escribir sin permiso de administrador.
+    let carpeta = if temporal.starts_with(letra) { temporal.clone() } else { "${letra}:\\" }
+    let v = match try trasvase.velocidad.medir(carpeta) {
+        .Ok(m) => Velocidad { letra: letra.clone(), medida: .Some(m), fallo: "" }
+        .Err(f) => Velocidad { letra: letra.clone(), medida: .None, fallo: trasvase.win.explicar(f.codigo) }
+    }
+    std.sync.Shared.with_mutex(b) { mut x =>
+        let quedan: Vec<Velocidad> = []
+        for y in x.velocidades { if y.letra != letra { quedan.push(y.clone()) } }
+        quedan.push(v.clone())
+        x.velocidades = move quedan
+        x.midiendo = ""
+        x.rev += 1
+    }
+}
+
+fn avisar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, bien: bool, texto: str) {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        x.aviso = texto.clone()
+        x.aviso_bien = bien
+        x.rev += 1
+    }
+}
+
+fn contar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, d: trasvase.mudanza.Desenlace, bien: str) {
+    match d {
+        .Bien => avisar(b, true, bien)
+        .ConProblemas => avisar(b, false, "No está entero, así que no he tocado el original. Abajo tienes los archivos con problemas.")
+        .Cancelado => avisar(b, false, "Cancelado. El original está donde estaba y lo copiado sirve para seguir luego.")
+        .No { motivo } => avisar(b, false, motivo)
+    }
+}
+
+/// ¿Es una mudanza que ya se empezó, de la misma carpeta al mismo sitio?
+fn conocida(ruta: str, m: trasvase.mudanza.Mudanza) -> bool needs { std.sys.Fs } {
+    let .Some(d) = trasvase.mudanza.leer_diario(ruta) else { return false }
+    for x in d.mudanzas {
+        if trasvase.copia.clave(x.origen) == trasvase.copia.clave(m.origen) && trasvase.copia.clave(x.destino) == trasvase.copia.clave(m.destino) { return true }
+    }
+    false
+}
+
+/// Apunta una mudanza en el diario. Devuelve si ha quedado guardada.
+fn apuntar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, ruta: str, m: trasvase.mudanza.Mudanza) -> bool needs { std.sys.Fs, trasvase.win.Sys } {
+    cambiar_diario(b, ruta, m, true)
+}
+
+fn olvidar(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, ruta: str, m: trasvase.mudanza.Mudanza) needs { std.sys.Fs, trasvase.win.Sys } {
+    let _ = cambiar_diario(b, ruta, m, false)
+}
+
+fn cambiar_diario(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, ruta: str, m: trasvase.mudanza.Mudanza, poner: bool) -> bool needs { std.sys.Fs, trasvase.win.Sys } {
+    let .Some(d) = trasvase.mudanza.leer_diario(ruta) else {
+        avisar(b, false, "El diario de mudanzas está estropeado y no quiero escribir encima. Está en ${ruta}.")
+        return false
+    }
+    let v: Vec<trasvase.mudanza.Mudanza> = []
+    if poner { v.push(m.clone()) }
+    for x in d.mudanzas { if trasvase.copia.clave(x.origen) != trasvase.copia.clave(m.origen) { v.push(x.clone()) } }
+    try {
+        trasvase.mudanza.guardar_diario(ruta, trasvase.mudanza.Diario { mudanzas: move v })?
+        true
+    } catch {
+        _ => {
+            avisar(b, false, "No he podido escribir el diario de mudanzas en ${ruta}, así que no he empezado.")
+            false
+        }
+    }
+}
+
+pub fn mover(
+    b: view std.sync.Shared<std.sync.Mutex<Buzon>>, t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>
+    mando: trasvase.copia.Mando, diario: str,
+) needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let (sig, fin) = siguiente(b, true)
+        if fin { break }
+        let .Some(o) = sig else {
+            trasvase.win.Sys.dormir(20)
+            continue
+        }
+        mando.limpiar()
+        std.sync.Shared.with_mutex(b) { mut x =>
+            x.moviendo = .Some(o.clone())
+            x.aviso = ""
+            x.forzable = ""
+            x.rev += 1
+        }
+        hacer(b, t, mando, diario, o)
+        std.sync.Shared.with_mutex(b) { mut x =>
+            x.moviendo = .None
+            // Los tamaños han cambiado: se vuelven a pesar.
+            x.raices = []
+            x.rev += 1
+        }
+        pedir(b, .Discos)
+    }
+}
+
+/// Un disco de platos va peor con muchas cabezas pidiendo a la vez.
+fn hilos_para(b: view std.sync.Shared<std.sync.Mutex<Buzon>>, de: str, a: str) -> u64 {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        for v in x.volumenes { if v.giratorio && (de.starts_with(v.letra) || a.starts_with(v.letra)) { return 2 } }
+        8
+    }
+}
+
+fn hacer(
+    b: view std.sync.Shared<std.sync.Mutex<Buzon>>, t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>
+    mando: trasvase.copia.Mando, diario: str, o: Orden,
+) needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    match o {
+        .Comparar { de, a, a_fondo } => {
+            let bien = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: de.clone(), a: a.clone(), solo_mirar: true, a_fondo }, mando, t, hilos_para(b, de, a))
+            if mando.cancelado() { avisar(b, false, "Comparación cancelada.") }
+            else if bien { avisar(b, true, if a_fondo { "No falta nada: todos los archivos son idénticos, byte a byte." } else { "No falta nada: coinciden todos los tamaños y fechas." }) }
+        }
+        .Copiar { de, a, reemplazar } => {
+            let bien = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: de.clone(), a: a.clone(), reemplazar }, mando, t, hilos_para(b, de, a))
+            if mando.cancelado() { avisar(b, false, "Copia cancelada. Lo ya copiado sirve: si repites, sigue donde lo dejó.") }
+            else if bien { avisar(b, true, "Copia terminada y releída: todos los archivos son idénticos.") }
+        }
+        .Mudar { m } => {
+            let seguir = conocida(diario, m)
+            if !seguir && trasvase.mudanza.destino_ocupado(m.destino) {
+                avisar(b, false, "En ${m.destino} ya hay cosas y no quiero mezclarlas. Elige otra carpeta.")
+                return
+            }
+            // Primero se apunta: si se va la luz a mitad, al volver se sabe qué estaba pasando.
+            if !apuntar(b, diario, trasvase.mudanza.Mudanza { origen: m.origen.clone(), destino: m.destino.clone(), bytes: m.bytes, archivos: m.archivos, fecha: ahora(), devuelta: false }) { return }
+            refrescar(b, diario)
+            let r = trasvase.mudanza.mudar(m, seguir, mando, t, hilos_para(b, m.origen, m.destino))
+            let (n, by) = std.sync.Shared.with_mutex(t) { mut x => (x.vistos, x.bytes) }
+            if r is .Bien {
+                let _ = apuntar(b, diario, trasvase.mudanza.Mudanza { origen: m.origen.clone(), destino: m.destino.clone(), bytes: by, archivos: n, fecha: ahora(), devuelta: false })
+            }
+            contar(b, r, "${trasvase.win.nombre(m.origen)} ya funciona desde ${m.destino[0..2]}. El original sigue guardado hasta que liberes su espacio.")
+        }
+        .Liberar { m, forzar } => {
+            let r = trasvase.mudanza.liberar(m, forzar, mando, t, hilos_para(b, m.origen, m.destino))
+            let (faltan, fallos) = std.sync.Shared.with_mutex(t) { mut x => (x.cuenta[4], x.cuenta[6]) }
+            if r is .ConProblemas && fallos == 0 {
+                std.sync.Shared.with_mutex(b) { mut x =>
+                    x.forzable = m.origen.clone()
+                    x.forzable_n = faltan
+                }
+                avisar(b, false, "En ${m.destino[0..2]} ${if faltan == 1 { "falta 1 archivo que está" } else { "faltan ${trasvase.texto.miles(faltan)} archivos que están" }} en el original de ${trasvase.win.nombre(m.origen)}, así que no lo he borrado.")
+            } else {
+                contar(b, r, "Listo: ${trasvase.texto.peso(m.bytes)} libres más en ${m.origen[0..2]}.")
+            }
+        }
+        .Devolver { m } => {
+            let r = trasvase.mudanza.devolver(m, mando, t, hilos_para(b, m.origen, m.destino))
+            if r is .Bien {
+                let _ = apuntar(b, diario, trasvase.mudanza.Mudanza { origen: m.origen.clone(), destino: m.destino.clone(), bytes: m.bytes, archivos: m.archivos, fecha: ahora(), devuelta: true })
+            }
+            contar(b, r, "${trasvase.win.nombre(m.origen)} vuelve a estar en ${m.origen[0..2]}. La copia de ${m.destino[0..2]} sigue ahí por si la quieres.")
+        }
+        _ => ()
+    }
+}

@@ -1,0 +1,56 @@
+/// Prueba de velocidad: escribe y lee un archivo sin pasar por la memoria de Windows.
+namespace trasvase.velocidad
+
+@derive(Copy, Eq)
+pub struct Medida { lee: u64, escribe: u64, salteado: u64 }
+
+priv const TROZO: u64 = 1_048_576
+priv const TROZOS: u64 = 256
+
+/// Bytes por segundo en seguido, y lecturas sueltas de 4 KB por segundo.
+pub fn medir(carpeta: str) -> Medida needs { trasvase.win.Sys, std.sys.Clock } fails { trasvase.win.Fallo } {
+    let ruta = trasvase.win.unir(carpeta, "trasvase-velocidad.tmp")
+    // 0x04000000: Windows lo borra solo al cerrarlo, aunque el programa se corte.
+    let flags = trasvase.win.SIN_CACHE | 0x8000_0000 | 0x0400_0000
+    let h = trasvase.win.Sys.abrir(trasvase.win.ancha(ruta), trasvase.win.LEER | trasvase.win.ESCRIBIR, 0, .None, trasvase.win.CREAR, flags, 0)
+    if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta } }
+    let buf = trasvase.win.Sys.reservar(.None, TROZO, 0x3000, 4)
+    defer {
+        let _ = trasvase.win.Sys.cerrar(h)
+        let _ = trasvase.win.Sys.soltar(buf, 0, 0x8000)
+    }
+    // Algunos discos comprimen: con ceros darían una velocidad que no es verdad.
+    let azar: Vec<u8> = Vec.with_capacity(TROZO)
+    let x: u64 = 0x9E37_79B9_7F4A_7C15
+    for _i in 0..TROZO {
+        x = x ^ ((x & 0x7_FFFF_FFFF_FFFF) << 13)
+        x = x ^ (x >> 7)
+        x = x ^ ((x & 0x7FFF_FFFF_FFFF) << 17)
+        azar.push((x & 0xFF).to_u8())
+    }
+    let _ = trasvase.win.Sys.meter(buf, azar, std.ffi.CSize.from_u64(TROZO))
+    let n: u32 = 0
+    let r = std.time.Timer.start()
+    for _i in 0..TROZOS {
+        if trasvase.win.Sys.escribir(trasvase.win.puntero(h), buf, TROZO.to_u32(), mut n, .None) == 0 {
+            fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta }
+        }
+    }
+    let _ = trasvase.win.Sys.vaciar(h)
+    let escribe = por_segundo(TROZO * TROZOS, r.elapsed_ns())
+    let pos: i64 = 0
+    let _ = trasvase.win.Sys.situar(h, 0, mut pos, 0)
+    let r2 = std.time.Timer.start()
+    for _i in 0..TROZOS { let _ = trasvase.win.Sys.leer(trasvase.win.puntero(h), buf, TROZO.to_u32(), mut n, .None) }
+    let lee = por_segundo(TROZO * TROZOS, r2.elapsed_ns())
+    let r3 = std.time.Timer.start()
+    let k: u64 = 12_345
+    for _i in 0..1500u64 {
+        k = (k * 1_103_515_245 + 12_345) % 2_147_483_648
+        let _ = trasvase.win.Sys.situar(h, ((k % (TROZOS * 256)) * 4096).to_i64(), mut pos, 0)
+        let _ = trasvase.win.Sys.leer(trasvase.win.puntero(h), buf, 4096, mut n, .None)
+    }
+    Medida { lee, escribe, salteado: por_segundo(1500, r3.elapsed_ns()) }
+}
+
+fn por_segundo(n: u64, ns: u64) -> u64 { if ns == 0 { 0 } else { (n.to_f64() * 1_000_000_000.0 / ns.to_f64()).to_u64() } }

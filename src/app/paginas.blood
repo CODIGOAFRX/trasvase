@@ -1,0 +1,681 @@
+/// Las cinco pantallas.
+namespace trasvase.ventana
+
+pub const LADO: f32 = 232.0
+pub const MARGEN: f32 = 36.0
+
+pub fn dibujar(s: App, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let ancho = vp.w - LADO - MARGEN * 2.0 - 1.0
+    v.row("raiz", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(fondo()) }) }) { mut v =>
+        lateral(s, mut v)
+        v.rect("filete", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(filete()) }) })
+        let nombre = match s.pagina { .Discos => "discos", .Espacio => "espacio", .Comparar => "comparar", .Trasvases => "trasvases", .Mudanzas => "mudanzas" }
+        v.scroll("desliza-${nombre}", ui.Box { h: .Fill }) { mut v =>
+            v.col("pagina", ui.Box { gap: 22.0, style: v.style(ui.Style { pad: ui.Insets { left: MARGEN, top: 28.0, right: MARGEN, bottom: 36.0 }, fade_enter: true, enter_dy: 8.0, transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
+                if !s.aviso.is_empty() { aviso(s, mut v, ancho) }
+                match s.pagina {
+                    .Discos => discos(s, mut v, ancho)
+                    .Espacio => espacio(s, mut v, ancho)
+                    .Comparar => comparar(s, mut v, ancho)
+                    .Trasvases => trasvases(s, mut v, ancho)
+                    .Mudanzas => mudanzas(s, mut v, ancho)
+                }
+            }
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .NoConfirmar)
+}
+
+fn aviso(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let c = if s.aviso_bien { azul_claro() } else { naranja() }
+    v.row("aviso", ui.Box { gap: 14.0, align: .Center, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(c), pad: ui.Insets.xy(14.0, 10.0), fade_enter: true, fade_exit: true, enter_dy: -6.0 }) }) { mut v =>
+        v.canvas("marca", ui.Size { w: 14.0, h: 14.0 }) { mut p, _t =>
+            let st = ui.canvas.StrokeStyle { width: 2.0, ink: c, caps: 1 }
+            if s.aviso_bien {
+                p.line(ui.canvas.Pt.new(2.0, 7.5), ui.canvas.Pt.new(5.5, 11.0), st)
+                p.line(ui.canvas.Pt.new(5.5, 11.0), ui.canvas.Pt.new(12.0, 3.0), st)
+            } else {
+                p.line(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(7.0, 8.0), st)
+                p.line(ui.canvas.Pt.new(7.0, 11.5), ui.canvas.Pt.new(7.0, 12.0), st)
+            }
+        }
+        v.decorative()
+        v.text_box("t", s.aviso, .Fixed(ancho - 160.0), .Hug, v.style(ui.Style { font: ui.Font { line_height: 19.0, ..letra(NORMAL, false) }, color: .Some(blanco()) }))
+        v.describe_live_polite()
+        v.space()
+        boton(mut v, "x", "Cerrar", .CerrarAviso, .Callado)
+    }
+}
+
+fn lateral(s: App, mut v: ui.View<Msg>) {
+    v.col("lateral", ui.Box { w: .Fixed(LADO), h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 24.0) }) }) { mut v =>
+        v.row("marca", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 24.0 } }) { mut v =>
+            // Dos depósitos: uno se vacía, el otro se llena y el bloque azul acaba de llegar.
+            v.row("logo", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0), gap: 2.0, align: .End }) { mut v =>
+                v.col("a", ui.Box { w: .Fixed(8.0), h: .Fixed(20.0), justify: .End, style: v.style(ui.Style { bg: .Some(tinta(0x3A3A3A)) }) }) { mut v =>
+                    v.rect("n", ui.Box { w: .Fixed(8.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(blanco()) }) })
+                }
+                v.col("b", ui.Box { w: .Fixed(8.0), h: .Fixed(20.0), justify: .End, gap: 2.0, style: v.style(ui.Style { bg: .Some(tinta(0x3A3A3A)) }) }) { mut v =>
+                    v.rect("n", ui.Box { w: .Fixed(8.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(azul_claro()) }) })
+                    v.rect("m", ui.Box { w: .Fixed(8.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(blanco()) }) })
+                }
+            }
+            v.decorative()
+            di(mut v, "n", "TRASVASE", NORMAL, blanco(), true)
+        }
+        let en_marcha = s.ocupado() && (s.moviendo is .Some(.Copiar { .. }))
+        entrada(s, mut v, .Discos, "Discos", if s.volumenes.is_empty() { "" } else { "${s.volumenes.len()}" })
+        entrada(s, mut v, .Espacio, "Espacio", "")
+        entrada(s, mut v, .Comparar, "Comparar", "")
+        entrada(s, mut v, .Trasvases, "Trasvases", if en_marcha { "${s.foto.tanto()} %" } else { "" })
+        entrada(s, mut v, .Mudanzas, "Mudanzas", if s.filas.is_empty() { "" } else { "${s.filas.len()}" })
+        v.space()
+        v.spacer("aire", .Fill, .Fill)
+        for i in 0..s.volumenes.len() {
+            let d = s.volumenes[i]
+            v.col("d${d.letra}", ui.Box { gap: 3.0, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 9.0), hover_bg: .Some(alto()), bg: .Some(fondo()) }) }) { mut v =>
+                v.on_click(.Entrar { ruta: "${d.letra}:\\" })
+                v.describe_click_label("Ver qué ocupa ${nombre_disco(d)}")
+                di(mut v, "n", trasvase.texto.recortar(nombre_disco(d), 24), NORMAL, blanco())
+                di(mut v, "l", "${trasvase.texto.peso(d.libre)} libres", NORMAL, if justo(d) { rojo() } else { gris() })
+                v.spacer("a", .Fixed(1.0), .Fixed(4.0))
+                tira(mut v, "t", LADO - 52.0, 10.0, partes(s, d), d.total.to_f64(), fondo())
+            }
+        }
+    }
+}
+
+/// Menos de un 10 % libre: Windows empieza a ir mal.
+pub fn justo(d: trasvase.discos.Volumen) -> bool { d.total > 0 && d.libre * 10 < d.total }
+
+/// La tira lleva los colores de sus carpetas cuando ya se han pesado; si no, un solo tono.
+fn partes(s: App, d: trasvase.discos.Volumen) -> Vec<(f64, ui.Color)> {
+    let usado = d.total - d.libre
+    let raiz = "${d.letra}:\\"
+    let out: Vec<(f64, ui.Color)> = []
+    let pesos: Vec<trasvase.arbol.Peso> = []
+    if s.pesos_de == raiz && !s.pesos.is_empty() { pesos = s.pesos.clone() } else {
+        for g in s.guardados { if g.ruta == raiz { pesos = g.pesos.clone() } }
+    }
+    if pesos.is_empty() {
+        out.push((usado.to_f64(), if justo(d) { rojo() } else { tinta(0xD0D0D0) }))
+        return out
+    }
+    let resto = usado
+    for i in 0..pesos.len() {
+        if i >= 7 { break }
+        let b = if pesos[i].bytes > resto { resto } else { pesos[i].bytes }
+        out.push((b.to_f64(), de_carpeta(i)))
+        resto -= b
+    }
+    out.push((resto.to_f64(), tinta(0x6F6F6F)))
+    out
+}
+
+fn entrada(s: App, mut v: ui.View<Msg>, p: Pagina, texto: str, cuenta: str) {
+    let puesta = s.pagina == p
+    v.row(texto, ui.Box { align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 9.0), bg: .Some(if puesta { alto() } else { fondo() }), hover_bg: .Some(if puesta { alto() } else { panel() }), transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
+        v.on_click(.Ir { p })
+        v.describe_radio(puesta)
+        di(mut v, "t", texto, NORMAL, if puesta { blanco() } else { gris() })
+        v.space()
+        if !cuenta.is_empty() { di(mut v, "c", cuenta, NORMAL, tenue()) }
+    }
+}
+
+/// Título, coletilla y acciones. `botones` es lo que ocupan las acciones: la coletilla se queda con el resto.
+fn cabecera(mut v: ui.View<Msg>, fuerte: str, resto: str, ancho: f32, botones: f32, acciones: |mut ui.View<Msg>| -> ()) {
+    let tam: f32 = if ancho < 960.0 { 18.0 } else { 24.0 }
+    let hueco = std.num.max<f32>((ancho - botones - 24.0) / (tam * PASO) - fuerte.len().to_f32() - 2.0, 8.0)
+    v.row("cabecera", ui.Box { align: .Center, min_h: 40.0, gap: 16.0 }) { mut v =>
+        titulo(mut v, "titulo", fuerte, trasvase.texto.recortar(resto, hueco.to_u64()), tam)
+        v.space()
+        v.row("acciones", ui.Box { w: .Hug, gap: 8.0 }) { mut v => acciones(mut v) }
+    }
+}
+
+// ---------------------------------------------------------------- Discos
+
+fn discos(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let libre: u64 = 0
+    for d in s.volumenes { if !d.red && !d.nube { libre += d.libre } }
+    cabecera(mut v, "Discos", "${trasvase.texto.peso(libre)} libres entre todos.", ancho, 0.0, { mut _v => () })
+    v.col("lista", ui.Box { gap: 8.0 }) { mut v =>
+        for d in s.volumenes { disco(s, mut v, d, ancho) }
+    }
+}
+
+fn disco(s: App, mut v: ui.View<Msg>, d: trasvase.discos.Volumen, ancho: f32) {
+    let dentro = ancho - 42.0
+    v.col("v${d.letra}", ui.Box { gap: 16.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(20.0) }) }) { mut v =>
+        v.row("arriba", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            titulo(mut v, "n", nombre_disco(d), trasvase.texto.recortar(que_es(d), 48), 16.0)
+            v.space()
+            boton(mut v, "m", if s.midiendo == d.letra { "Midiendo…" } else { "Medir velocidad" }, .Medir { letra: d.letra.clone() }, .Normal, !s.midiendo.is_empty() || d.red || d.nube)
+            boton(mut v, "o", "Ver qué ocupa", .Entrar { ruta: "${d.letra}:\\" })
+        }
+        tira(mut v, "t", dentro, 22.0, partes(s, d), d.total.to_f64(), panel())
+        let dos_filas = dentro < 930.0
+        v.row("cifras", ui.Box { gap: 34.0 }) { mut v =>
+            cifra(mut v, "libre", trasvase.texto.peso(d.libre), "libres de ${trasvase.texto.peso(d.total)}", if justo(d) { rojo() } else { blanco() })
+            if d.salud.temperatura is .Some(t) { cifra(mut v, "temp", "${t} °C", "temperatura", if t >= 65 { rojo() } else { blanco() }) }
+            if d.salud.desgaste is .Some(x) {
+                let queda: u64 = if x >= 100 { 0 } else { 100 - x }
+                cifra(mut v, "vida", "${queda} %", "de vida útil", if queda < 20 || d.salud.aviso { rojo() } else { blanco() })
+            }
+            if d.salud.escrito is .Some(x) { cifra(mut v, "esc", trasvase.texto.peso(x), "escritos en total", blanco()) }
+            if !dos_filas { velocidad(s, mut v, d) }
+        }
+        if dos_filas {
+            let medida = false
+            for y in s.velocidades { if y.letra == d.letra { medida = true } }
+            if medida { v.row("cifras2", ui.Box { gap: 34.0 }) { mut v => velocidad(s, mut v, d) } }
+        }
+    }
+}
+
+fn velocidad(s: App, mut v: ui.View<Msg>, d: trasvase.discos.Volumen) {
+    for y in s.velocidades {
+        if y.letra != d.letra { continue }
+        if y.medida is .Some(m) {
+            cifra(mut v, "lee", "${trasvase.texto.miles(m.lee / 1_000_000)} MB/s", "lee", azul_claro())
+            cifra(mut v, "escribe", "${trasvase.texto.miles(m.escribe / 1_000_000)} MB/s", "escribe", azul_claro())
+            cifra(mut v, "salta", trasvase.texto.miles(m.salteado), "lecturas sueltas/s", azul_claro())
+        } else {
+            cifra(mut v, "nada", "Sin medir", trasvase.texto.recortar(y.fallo, 40), naranja())
+        }
+    }
+}
+
+fn que_es(d: trasvase.discos.Volumen) -> str {
+    let via = match d.bus { .Nvme => "NVMe", .Sata => "SATA", .Usb => "USB", .Otro => "" }
+    let m = if d.nube { return "Unidad virtual: ocupa sitio en otro disco" } else if d.red { "Unidad de red" } else if d.modelo.contains("Storage Space") { "Espacio de almacenamiento de Windows" } else { d.modelo.clone() }
+    let tipo = if d.giratorio { "disco de platos" } else { "" }
+    let out = m
+    if !via.is_empty() && !out.contains(via) { out = if out.is_empty() { via } else { "${out}, ${via}" } }
+    if !tipo.is_empty() { out = "${out}, ${tipo}" }
+    if out.is_empty() { d.sistema.clone() } else { out }
+}
+
+fn cifra(mut v: ui.View<Msg>, key: str, n: str, que: str, c: ui.Color) {
+    v.col(key, ui.Box { w: .Hug, gap: 3.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+        di(mut v, "n", n, 18.0, c, true)
+        di(mut v, "q", que, NORMAL, gris())
+    }
+}
+
+// ---------------------------------------------------------------- Espacio
+
+fn espacio(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let total: u64 = 0
+    for p in s.pesos { total += p.bytes }
+    let resto = if !s.pesando.is_empty() { "Contando, ${trasvase.texto.cuantos(s.vistos, "archivo", "archivos")} y ${trasvase.texto.peso(s.bytes)}." } else if s.pesos_de.is_empty() { "Elige un disco para ver qué lo llena." } else { "${trasvase.texto.peso(total)} en ${s.pesos_de}" }
+    cabecera(mut v, "Espacio", resto, ancho, if s.ruta.is_empty() { 0.0 } else if s.ruta.len() > 3 { 330.0 } else { 190.0 }, { mut v =>
+        if s.ruta.len() > 3 { boton(mut v, "sube", "Subir un nivel", .Subir) }
+        if !s.ruta.is_empty() { boton(mut v, "abre", "Abrir en el Explorador", .AbrirExplorador { ruta: s.ruta.clone() }) }
+    })
+    if s.ruta.is_empty() {
+        v.row("elige", ui.Box { gap: 8.0 }) { mut v =>
+            for d in s.volumenes { boton(mut v, "d${d.letra}", "${nombre_disco(d)}, ${trasvase.texto.peso(d.libre)} libres", .Entrar { ruta: "${d.letra}:\\" }) }
+        }
+        return
+    }
+    if !s.pesos_fallo.is_empty() { di(mut v, "fallo", s.pesos_fallo, NORMAL, naranja()) }
+    if !s.pesando.is_empty() && s.pesos.is_empty() {
+        v.col("esqueleto", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..8u64 { v.rect("e${i}", ui.Box { h: .Fixed(42.0), style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), opacity: 1.0 - i.to_f32() * 0.11 }) }) }
+        }
+        return
+    }
+    if s.pesos.is_empty() && s.pesos_fallo.is_empty() {
+        di(mut v, "vacia", "Esta carpeta está vacía.", NORMAL, gris())
+        return
+    }
+    let carril_w = ancho - 28.0 - 230.0 - 90.0 - 130.0 - 160.0 - 22.0 * 4.0 - 2.0
+    let mayor = if s.pesos.is_empty() || s.pesos[0].bytes == 0 { 1 } else { s.pesos[0].bytes }
+    v.col("filas", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..s.pesos.len() {
+            if i >= s.tope_filas { break }
+            let p = s.pesos[i]
+            let r = trasvase.win.unir(s.pesos_de, p.nombre)
+            let se_abre = p.carpeta && !p.enlace
+            v.row("${p.nombre}", ui.Box { h: .Fixed(42.0), align: .Center, gap: 22.0, style: v.style(ui.Style { bg: .Some(panel()), hover_bg: if se_abre { .Some(alto()) } else { .None }, border_w: 1.0, border: .Some(filete()), pad: ui.Insets.xy(14.0, 0.0), animate: true }) }) { mut v =>
+                if se_abre {
+                    v.on_click(.Entrar { ruta: r.clone() })
+                    v.describe_click_label("Entrar en ${p.nombre}")
+                }
+                v.row("n", ui.Box { w: .Fixed(230.0), gap: 9.0, align: .Center }) { mut v =>
+                    v.rect("c", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { bg: .Some(if i < 7 { de_carpeta(i) } else { tinta(0x6F6F6F) }) }) })
+                    di_fijo(mut v, "t", p.nombre, 212.0, blanco(), false, p.carpeta)
+                }
+                di_fijo(mut v, "b", if p.cerrada && p.bytes == 0 { "sin permiso" } else { trasvase.texto.peso(p.bytes) }, 90.0, gris(), true)
+                carril(mut v, "l", std.num.max<f32>(carril_w, 40.0), (p.bytes.to_f64() / mayor.to_f64()).to_f32(), if i < 7 { de_carpeta(i) } else { tinta(0x6F6F6F) })
+                di_fijo(mut v, "a", if p.enlace { "enlace" } else if p.carpeta { trasvase.texto.cuantos(p.archivos, "archivo", "archivos") } else { "" }, 130.0, tenue(), true)
+                v.row("x", ui.Box { w: .Fixed(160.0), gap: 4.0, justify: .End }) { mut v =>
+                    if se_abre {
+                        boton(mut v, "c", "Copiar", .PrepararCopia { ruta: r.clone() }, .Callado)
+                        if !trasvase.mudanza.intocable(r, s.usuario) { boton(mut v, "m", "Mudar", .PrepararMudanza { ruta: r.clone() }, .Callado) }
+                    }
+                }
+            }
+        }
+    }
+    if s.pesando.is_empty() && s.volumen(s.pesos_de) is .Some(d) && s.pesos_de.len() <= 3 && d.total - d.libre > total + 1_073_741_824 {
+        di(mut v, "resto", "Otros ${trasvase.texto.peso(d.total - d.libre - total)} son de Windows o de carpetas que no deja ver sin administrador.", NORMAL, tenue())
+    }
+    if s.pesos.len() > s.tope_filas { boton(mut v, "mas", "Ver ${trasvase.texto.cuantos(s.pesos.len() - s.tope_filas, "elemento más", "elementos más")}", .MasFilas) }
+}
+
+// ---------------------------------------------------------------- Comparar y trasvases
+
+fn dos_rutas(s: App, mut v: ui.View<Msg>, uno: str, dos: str, ancho: f32) {
+    v.row("rutas", ui.Box { gap: 20.0 }) { mut v =>
+        ruta(mut v, "de", uno, s.de, donde(s, s.de), .De, s.ocupado())
+        ruta(mut v, "a", dos, s.a, donde(s, s.a), .A, s.ocupado())
+    }
+    if s.selector is .Some(.De | .A) { selector(s, mut v, ancho) }
+}
+
+/// «Fotos del verano, en Windows (C:)»: lo que de verdad distingue una ruta larga.
+fn donde(s: App, r: str) -> str {
+    if r.len() < 3 { return "" }
+    let v = s.volumen(r)
+    if v is .None { return "Ese disco no está" }
+    let limpio = if r.ends_with("\\") && r.len() > 3 { r[0..r.len() - 1].clone() } else { r.clone() }
+    if v is .Some(d) { "${if limpio.len() <= 3 { "Todo el disco" } else { trasvase.win.nombre(limpio) }}, en ${trasvase.texto.recortar(nombre_disco(d), 24)}" } else { "" }
+}
+
+/// Selector de carpetas propio: discos, luego carpetas, y «Elegir esta».
+fn selector(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let dentro = ancho - 30.0
+    v.col("selector", ui.Box { gap: 10.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(azul()), pad: ui.Insets.all(14.0), fade_enter: true, enter_dy: -8.0, transition: .Curve(motion.SNAP.enter) }) }) { mut v =>
+        v.row("cab", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let que = match s.selector { .Some(.De) => "Origen", .Some(.A) => "Destino", .Some(.MuDe) => "Carpeta", _ => "Adónde" }
+            titulo(mut v, "t", que, if s.sel_ruta.is_empty() { "Elige un disco." } else { trasvase.texto.recortar(s.sel_ruta, ((dentro - 420.0) / (16.0 * PASO)).to_u64()) }, 16.0)
+            v.space()
+            if !s.sel_ruta.is_empty() {
+                boton(mut v, "arriba", "Subir", .SelEntrar { ruta: trasvase.win.padre(s.sel_ruta) ?? "" })
+                boton(mut v, "esta", "Elegir esta carpeta", .SelAceptar, .Principal)
+            }
+            boton(mut v, "no", "Cerrar", .SelCerrar, .Callado)
+        }
+        if !s.sel_fallo.is_empty() { di(mut v, "f", s.sel_fallo, NORMAL, naranja()) }
+        v.scroll("lista-${s.sel_ruta}", ui.Box { h: .Fixed(264.0) }) { mut v =>
+            v.col("l", ui.Box { gap: 2.0 }) { mut v =>
+                if s.sel_ruta.is_empty() {
+                    for d in s.volumenes { linea(mut v, nombre_disco(d), "${trasvase.texto.peso(d.libre)} libres", "${d.letra}:\\", dentro) }
+                } else if s.sel_carpetas.is_empty() && s.sel_fallo.is_empty() {
+                    di(mut v, "vacia", "No tiene carpetas dentro.", NORMAL, tenue())
+                }
+                for i in 0..s.sel_carpetas.len() {
+                    if i >= 400 { break }
+                    linea(mut v, s.sel_carpetas[i], "", trasvase.win.unir(s.sel_ruta, s.sel_carpetas[i]), dentro)
+                }
+            }
+        }
+    }
+}
+
+fn linea(mut v: ui.View<Msg>, nombre: str, dato: str, r: str, ancho: f32) {
+    v.row(nombre, ui.Box { h: .Fixed(32.0), align: .Center, style: v.style(ui.Style { bg: .Some(panel()), hover_bg: .Some(alto()), pressed_bg: .Some(tinta(0x303030)), pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+        v.on_click(.SelEntrar { ruta: r.clone() })
+        v.describe_click_label("Abrir ${nombre}")
+        di_fijo(mut v, "n", nombre, ancho - 200.0, blanco())
+        v.space()
+        if !dato.is_empty() { di(mut v, "d", dato, NORMAL, gris()) }
+    }
+}
+
+fn comparar(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let listo = s.de.len() > 2 && s.a.len() > 2 && !s.ocupado()
+    cabecera(mut v, "Comparar", "Qué falta y qué es distinto, sin tocar nada.", ancho, 180.0, { mut v =>
+        boton(mut v, "gira", "Girar", .Girar, .Normal, s.ocupado())
+        boton(mut v, "va", "Comparar", .Comparar, .Principal, !listo)
+    })
+    dos_rutas(s, mut v, "Lo que tenías", "Donde debería estar", ancho)
+    v.row("modo", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        opcion(mut v, "o", "A fondo", "Rápido", s.a_fondo)
+        di(mut v, "q", if s.a_fondo { "Lee los archivos enteros y los compara byte a byte." } else { "Sólo mira que coincidan el tamaño y la fecha." }, NORMAL, gris())
+    }
+    if s.foto_de == .Comparar && !(s.foto.fase is .Nada) {
+        marcha(s, mut v, ancho)
+        arreglos(s, mut v)
+    } else {
+        espera(mut v, ancho)
+    }
+}
+
+/// Las reparaciones actúan sobre lo que se comparó. Si los campos ya dicen otra cosa, no se ofrecen.
+fn arreglos(s: App, mut v: ui.View<Msg>) {
+    let f = s.foto
+    if !(f.fase is .Terminado) || s.ocupado() { return }
+    let faltan = if f.solo_mirar { f.cuenta[4] } else { 0 }
+    let distintos = f.cuenta[5]
+    if faltan + distintos == 0 { return }
+    if sin_barra(s.de) != sin_barra(f.de) || sin_barra(s.a) != sin_barra(f.a) {
+        di(mut v, "cambio", "Has cambiado las carpetas: vuelve a comparar para poder arreglarlo.", NORMAL, naranja())
+        return
+    }
+    let en = f.a[0..2].clone()
+    v.row("arreglar", ui.Box { gap: 8.0 }) { mut v =>
+        if faltan > 0 { boton(mut v, "copia", "Copiar ${trasvase.texto.cuantos(faltan, "archivo que falta", "archivos que faltan")} a ${en}", .Arreglar { reemplazar: false }, .Principal) }
+        if distintos > 0 { boton(mut v, "pisa", "${if faltan > 0 { "Y además sustituir" } else { "Sustituir" }} ${trasvase.texto.cuantos(distintos, "distinto", "distintos")} en ${en}", .Arreglar { reemplazar: true }) }
+    }
+}
+
+fn sin_barra(r: str) -> str {
+    let x = r.trim().replace("/", "\\").lower()
+    while x.len() > 3 && x.ends_with("\\") { x = x[0..x.len() - 1].clone() }
+    x
+}
+
+/// El hueco del mapa antes de empezar.
+fn espera(mut v: ui.View<Msg>, ancho: f32) { puntos(mut v, "espera", std.num.min<f32>(ancho, 1150.0), 300.0, fondo()) }
+
+fn trasvases(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let peso = s.peso_de(sin_barra(s.de))
+    let destino = s.volumen(s.a)
+    let no_cabe = if peso is .Some(p) && destino is .Some(d) { p > d.libre } else { false }
+    let listo = s.de.len() > 2 && s.a.len() > 2 && !s.ocupado()
+    cabecera(mut v, "Trasvases", "Copiar y comprobar que ha llegado todo.", ancho, 240.0, { mut v =>
+        boton(mut v, "gira", "Girar", .Girar, .Normal, s.ocupado())
+        boton(mut v, "va", "Copiar y comprobar", .Copiar, .Principal, !listo)
+    })
+    dos_rutas(s, mut v, "De", "A", ancho)
+    if s.foto_de == .Trasvases && !(s.foto.fase is .Nada) {
+        marcha(s, mut v, ancho)
+        arreglos(s, mut v)
+        return
+    }
+    if peso is .Some(p) && destino is .Some(d) {
+        queda(mut v, "luego", d, if d.libre > p { d.libre - p } else { 0 }, ancho, fondo())
+        di(mut v, "peso", if no_cabe { "Son ${trasvase.texto.peso(p)} y puede que no quepan. Antes de copiar miro lo que ya esté." } else { "Son ${trasvase.texto.peso(p)}. Lo que ya esté en el destino no se vuelve a copiar, y nada se sustituye sin que lo pidas." }, NORMAL, if no_cabe { naranja() } else { gris() })
+    } else {
+        di(mut v, "ayuda", "Lo que ya esté en el destino no se vuelve a copiar, y nada se sustituye sin que lo pidas.", NORMAL, gris())
+    }
+    espera(mut v, ancho)
+}
+
+fn marcha(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    let f = s.foto
+    match f.fase {
+        .Contando => {
+            di(mut v, "contando", "Contando: ${trasvase.texto.cuantos(f.vistos, "archivo", "archivos")}, ${trasvase.texto.peso(f.bytes)}.", 16.0, gris())
+            return
+        }
+        .SinSitio { faltan } => {
+            di(mut v, "nocabe", "No cabe: faltan ${trasvase.texto.peso(faltan)} en el destino. No he copiado nada.", 16.0, naranja())
+            return
+        }
+        .SinOrigen { codigo } => {
+            di(mut v, "noesta", "${trasvase.win.explicar(codigo)}: ${f.de}", 16.0, naranja())
+            return
+        }
+        _ => ()
+    }
+    let lado: f32 = 250.0
+    let mapa_w = ancho - lado - 32.0
+    v.row("marcha", ui.Box { gap: 32.0, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+        v.col("izq", ui.Box { w: .Fixed(mapa_w), gap: 14.0 }) { mut v =>
+            titulo(mut v, "t", trasvase.texto.recortar(trasvase.win.nombre(f.de).replace(trasvase.mudanza.APARTADA, ""), 34), if f.por_celda == 1 { "Cada cuadro es un archivo." } else { "Cada cuadro son ${trasvase.texto.miles(f.por_celda)} archivos." }, 16.0)
+            mapa(mut v, "mapa", mapa_w, f.celdas, f.a_fondo, "${f.cuenta[3]} archivos idénticos, ${f.cuenta[4]} faltan, ${f.cuenta[5]} distintos, ${f.cuenta[6]} con error")
+            di_fijo(mut v, "actual", if f.fase is .Trabajando { f.actual } else { "" }, mapa_w, tenue())
+        }
+        v.col("der", ui.Box { w: .Fixed(lado), gap: 8.0 }) { mut v =>
+            let mal = f.fase is .Terminado && f.n_problemas > 0
+            di(mut v, "pct", if mal { trasvase.texto.miles(f.n_problemas) } else { "${f.tanto()} %" }, 52.0, if mal { naranja() } else { blanco() }, true)
+            v.describe_live_polite()
+            di(mut v, "ritmo", estado(f), NORMAL, gris())
+            v.spacer("a", .Fixed(1.0), .Fixed(10.0))
+            if f.a_fondo { leyenda(mut v, "ok", 3, "Idénticos", f.cuenta[3]) } else { leyenda(mut v, "ok", 7, "Mismo tamaño y fecha", f.cuenta[3]) }
+            if !f.solo_mirar { leyenda(mut v, "co", 7, "Por comprobar", f.cuenta[7] + f.cuenta[1]) }
+            leyenda(mut v, "cp", 2, "Comprobando", f.cuenta[2])
+            leyenda(mut v, "fa", 4, if f.solo_mirar { "Faltan" } else { "Con error" }, f.cuenta[4] + f.cuenta[6])
+            leyenda(mut v, "di", 5, "Distintos", f.cuenta[5])
+            leyenda(mut v, "pe", 0, "Pendientes", f.cuenta[0])
+            if f.sobran > 0 && !(f.fase is .Trabajando) {
+                di(mut v, "so", "${trasvase.texto.cuantos(f.sobran, "archivo está", "archivos están")} sólo en el destino", NORMAL, tenue())
+            }
+            if s.ocupado() {
+                v.spacer("b", .Fixed(1.0), .Fixed(10.0))
+                v.row("mandos", ui.Box { gap: 8.0 }) { mut v =>
+                    boton(mut v, "pa", if f.pausa { "Seguir" } else { "Pausar" }, .Pausar, if f.pausa { .Principal } else { .Normal })
+                    boton(mut v, "ca", "Cancelar", .Cancelar, .Callado)
+                }
+            }
+        }
+    }
+    if f.n_problemas > 0 { problemas(f, mut v, ancho) }
+}
+
+fn estado(f: Foto) -> str {
+    match f.fase {
+        .Terminado => if f.n_problemas > 0 { "con problemas, de ${trasvase.texto.miles(f.vistos)}" } else { "Terminado, ${trasvase.texto.peso(f.bytes)}" }
+        .Cancelado => "Cancelado"
+        _ => {
+            if f.pausa { return "En pausa" }
+            if f.ritmo < 1.0 { return "Empezando" }
+            let queda = if f.por_hacer > f.hechos { ((f.por_hacer - f.hechos).to_f64() / f.ritmo).to_u64() } else { 0 }
+            "${trasvase.texto.peso(f.ritmo.to_u64())}/s, ${trasvase.texto.duracion(queda)}"
+        }
+    }
+}
+
+fn leyenda(mut v: ui.View<Msg>, key: str, e: u8, texto: str, n: u64) {
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.rect("c", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { bg: .Some(if e == 0 { filete() } else { color_celda(e) }) }) })
+        di(mut v, "t", texto, NORMAL, gris())
+        v.space()
+        di(mut v, "n", trasvase.texto.miles(n), NORMAL, blanco(), true)
+    }
+}
+
+fn problemas(f: Foto, mut v: ui.View<Msg>, ancho: f32) {
+    v.col("problemas", ui.Box { gap: 4.0 }) { mut v =>
+        titulo(mut v, "t", trasvase.texto.cuantos(f.n_problemas, "archivo que mirar", "archivos que mirar"), if f.n_problemas > f.problemas.len() { "Los primeros ${f.problemas.len()}." } else { "" }, 16.0)
+        v.spacer("a", .Fixed(1.0), .Fixed(6.0))
+        for i in 0..f.problemas.len() {
+            let p = f.problemas[i]
+            v.row_ix(i, ui.Box { gap: 14.0, align: .Center, h: .Fixed(34.0), style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
+                v.rect("c", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { bg: .Some(color_celda(p.estado)) }) })
+                di_fijo(mut v, "r", p.rel, ancho - 28.0 - 9.0 - 330.0 - 90.0 - 44.0, blanco())
+                di_fijo(mut v, "p", if p.tam > 0 { trasvase.texto.peso(p.tam) } else { "" }, 90.0, gris(), true)
+                di_fijo(mut v, "q", que_pasa(p), 330.0, gris(), true)
+            }
+        }
+    }
+}
+
+fn que_pasa(p: trasvase.copia.Problema) -> str {
+    match p.estado {
+        4 => "Falta"
+        5 => if p.codigo == trasvase.copia.COD_MAS_NUEVO { "Distinto: el del destino es más nuevo" } else { "Es distinto" }
+        _ => if p.codigo == 1 { "Está sólo en la nube" } else { trasvase.win.explicar(p.codigo) }
+    }
+}
+
+// ---------------------------------------------------------------- Mudanzas
+
+fn mudanzas(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    cabecera(mut v, "Mudanzas", "A otro disco, sin romper rutas.", ancho, 300.0, { mut v =>
+        if s.nueva {
+            boton(mut v, "no", "Cerrar", .CerrarNueva, .Callado)
+        } else {
+            boton(mut v, "mano", "Ya la moví a mano", .NuevaMudanza { manual: true }, .Normal, s.ocupado())
+            boton(mut v, "nueva", "Nueva mudanza", .NuevaMudanza { manual: false }, .Principal, s.ocupado())
+        }
+    })
+    if s.nueva { formulario(s, mut v, ancho) }
+    if s.filas.is_empty() && !s.nueva {
+        v.col("vacio", ui.Box { gap: 10.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(24.0) }) }) { mut v =>
+            di(mut v, "a", "Todavía no has mudado nada.", 16.0, blanco(), true)
+            v.text_box("b", "Una mudanza copia la carpeta a otro disco, comprueba archivo por archivo que ha llegado igual y deja un enlace en la ruta de siempre. Los programas la siguen encontrando donde estaba. El original se queda guardado hasta que tú decidas liberar su espacio.", .Fixed(std.num.min<f32>(ancho - 48.0, 640.0)), .Hug, v.style(ui.Style { font: ui.Font { line_height: 20.0, ..letra(NORMAL, false) }, color: .Some(gris()) }))
+        }
+    }
+    if !s.filas.is_empty() {
+        let lw = std.num.max<f32>((ancho - 30.0 - 200.0 - 80.0 - 150.0 - 22.0 * 4.0) / 2.0, 60.0)
+        v.col("tabla", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("cab", ui.Box { gap: 22.0, pad: ui.Insets.xy(15.0, 4.0) }) { mut v =>
+                di_fijo(mut v, "1", "Carpeta", 200.0, tenue())
+                di_fijo(mut v, "2", "Tamaño", 80.0, tenue(), true)
+                di_fijo(mut v, "3", "Origen", lw, tenue())
+                di_fijo(mut v, "4", "Destino", lw, tenue())
+                di_fijo(mut v, "5", "Estado", 150.0, tenue())
+            }
+            let mayor: u64 = 1
+            for f in s.filas { if f.m.bytes > mayor { mayor = f.m.bytes } }
+            for f in s.filas { fila(s, mut v, f, mayor, lw, ancho) }
+        }
+    }
+    if s.foto_de == .Mudanzas && !(s.foto.fase is .Nada) { marcha(s, mut v, ancho) }
+}
+
+fn fila(s: App, mut v: ui.View<Msg>, f: trasvase.taller.Fila, mayor: u64, lw: f32, ancho: f32) {
+    let m = f.m
+    let activa = match s.moviendo {
+        .Some(.Mudar { m: x }) | .Some(.Devolver { m: x }) | .Some(.Liberar { m: x, .. }) => x.origen == m.origen
+        _ => false
+    }
+    let parte = std.num.max<f32>((m.bytes.to_f64() / mayor.to_f64()).to_f32(), 0.02)
+    let aqui = f.situacion is .Enlazada | .AMedias | .Devuelta | .SinEnlace
+    let alli = !(f.situacion is .Rota)
+    let (texto, color) = match f.situacion {
+        .AMedias => ("Se quedó a medias", naranja())
+        .Enlazada => ("Original guardado", gris())
+        .Liberada => ("Enlazada", gris())
+        .Rota => ("No encuentro ${m.destino[0..2]}", rojo())
+        .SinEnlace => ("Falta el enlace", rojo())
+        .Devuelta => ("Devuelta", tenue())
+    }
+    let quieto = s.ocupado()
+    v.col("f${m.origen}", ui.Box { gap: 8.0, style: v.style(ui.Style { bg: .Some(if activa { alto() } else { panel() }), border_w: 1.0, border: .Some(if activa { tinta(0x4A4A4A) } else { filete() }), pad: ui.Insets.xy(14.0, 12.0), fade_enter: true, fade_exit: true, animate: true }) }) { mut v =>
+        v.row("r", ui.Box { gap: 22.0, align: .Center }) { mut v =>
+            di_fijo(mut v, "n", trasvase.win.nombre(m.origen), 200.0, blanco(), false, true)
+            v.describe_label("${m.origen}, ahora en ${m.destino}")
+            di_fijo(mut v, "b", if m.bytes == 0 { "" } else { trasvase.texto.peso(m.bytes) }, 80.0, gris(), true)
+            via(mut v, "aqui", m.origen[0..2], lw, if aqui { parte } else { 0.0 }, if f.situacion is .Enlazada { tinta(0x6F6F6F) } else { blanco() })
+            via(mut v, "alli", m.destino[0..2], lw, if activa { parte * s.foto.tanto().to_f32() / 100.0 } else if alli { parte } else { 0.0 }, if activa { azul_claro() } else { blanco() })
+            di_fijo(mut v, "e", if activa { "Trabajando, ${s.foto.tanto()} %" } else { texto }, 150.0, if activa { azul_claro() } else { color })
+        }
+        v.row("p", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            let hueco = (ancho - 30.0 - 230.0) / (NORMAL * PASO)
+            let cada = std.num.max<f32>((hueco - 44.0) / 2.0, 10.0).to_u64()
+            let cuando = if m.archivos > 0 && m.fecha > 0 { ". ${trasvase.texto.cuantos(m.archivos, "archivo comprobado", "archivos comprobados")} el ${trasvase.texto.dia(m.fecha)}" } else { "" }
+            di(mut v, "a", "${trasvase.texto.recortar(m.origen, cada)} en ${trasvase.texto.recortar(m.destino, cada)}${cuando}", NORMAL, tenue())
+            v.space()
+            v.row("x", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                match f.situacion {
+                    .Enlazada => {
+                        boton(mut v, "d", "Devolver", .Devolver { m: m.clone() }, .Normal, quieto)
+                        boton(mut v, "l", "Liberar espacio", .Confirmar { origen: m.origen.clone() }, .Normal, quieto)
+                    }
+                    .Liberada => boton(mut v, "d", "Devolver", .Devolver { m: m.clone() }, .Normal, quieto)
+                    .AMedias => {
+                        boton(mut v, "o", "Quitar de la lista", .Olvidar { m: m.clone() }, .Normal, quieto)
+                        boton(mut v, "s", "Seguir", .Seguir { m: m.clone() }, .Principal, quieto)
+                    }
+                    .SinEnlace => boton(mut v, "r", "Recuperar", .Devolver { m: m.clone() }, .Principal, quieto)
+                    .Rota | .Devuelta => boton(mut v, "o", "Quitar de la lista", .Olvidar { m: m.clone() }, .Normal, quieto)
+                }
+            }
+        }
+        if s.confirmando == m.origen {
+            let forzar = s.forzable == m.origen
+            let en = m.destino[0..2].clone()
+            v.row("c", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 2.0 }, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+                let aviso = if forzar { "En ${en} ${if s.forzable_n == 1 { "falta 1 archivo, que se perderá" } else { "faltan ${trasvase.texto.miles(s.forzable_n)} archivos, que se perderán" }} al borrar el original. Sigue sólo si los borraste tú." } else { "Se borrará el original guardado junto a ${trasvase.texto.recortar(m.origen, 60)}. No pasa por la papelera y no se puede deshacer. La carpeta seguirá funcionando desde ${en}." }
+                v.text_box("t", aviso, .Fixed(ancho - 330.0), .Hug, v.style(ui.Style { font: ui.Font { line_height: 19.0, ..letra(NORMAL, false) }, color: .Some(if forzar { naranja() } else { blanco() }) }))
+                v.space()
+                boton(mut v, "no", "Dejarlo", .NoConfirmar)
+                boton(mut v, "si", if forzar { "Borrar igualmente" } else { "Borrar original" }, .Liberar { m: m.clone(), forzar }, .Peligro, quieto)
+            }
+        }
+    }
+}
+
+/// Un carril con la letra de su disco delante.
+fn via(mut v: ui.View<Msg>, key: str, disco: str, ancho: f32, parte: f32, c: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed(ancho), gap: 8.0, align: .Center }) { mut v =>
+        di_fijo(mut v, "d", disco, 18.0, gris())
+        carril(mut v, "c", ancho - 26.0, parte, c)
+    }
+}
+
+fn formulario(s: App, mut v: ui.View<Msg>, ancho: f32) {
+    v.col("form", ui.Box { gap: 18.0, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(20.0), fade_enter: true, enter_dy: -8.0, transition: .Curve(motion.REFLOW.enter) }) }) { mut v =>
+        v.row("rutas", ui.Box { gap: 20.0 }) { mut v =>
+            if s.manual {
+                ruta(mut v, "de", "Ruta que tenía antes", s.mu_de, donde(s, s.mu_de), .MuDe, false)
+                ruta(mut v, "a", "Dónde está ahora", s.mu_a, donde(s, s.mu_a), .MuA, false)
+            } else {
+                ruta(mut v, "de", "Carpeta que quieres mudar", s.mu_de, donde(s, s.mu_de), .MuDe, false)
+                ruta(mut v, "a", "Adónde", s.mu_a, donde(s, s.mu_a), .MuA, false)
+            }
+        }
+        if s.selector is .Some(.MuDe | .MuA) { selector(s, mut v, ancho - 42.0) }
+        if s.manual {
+            v.row("pie", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                di(mut v, "q", "Crea un enlace en la ruta antigua para que los programas vuelvan a encontrarla.", NORMAL, gris())
+                v.space()
+                boton(mut v, "ok", "Crear enlace", .Enlazar, .Principal, s.mu_de.len() < 4 || s.mu_a.len() < 4)
+            }
+            return
+        }
+        let origen = s.volumen(s.mu_de)
+        let mu_peso = s.peso_de(sin_barra(s.mu_de))
+        let destino = s.volumen(s.mu_a)
+        if mu_peso is .Some(peso) && origen is .Some(o) && destino is .Some(d) && s.impedimento is .None {
+            let w = (ancho - 42.0 - 20.0) / 2.0
+            v.row("quedan", ui.Box { gap: 20.0 }) { mut v =>
+                queda(mut v, "o", o, o.libre + peso, w, panel())
+                queda(mut v, "d", d, if d.libre > peso { d.libre - peso } else { 0 }, w, panel())
+            }
+        }
+        v.row("pie", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            let sin_sitio = if mu_peso is .Some(p) && destino is .Some(d) { p + 536_870_912 > d.libre } else { false }
+            let (texto, c) = if s.impedimento is .Some(x) { (x.clone(), naranja()) }
+                else if s.mu_de.len() < 4 || s.mu_a.len() < 4 { ("Elige una carpeta y el disco al que quieres llevarla.", gris()) }
+                else if mu_peso is .None { ("Midiendo la carpeta…", gris()) }
+                else if sin_sitio { ("No cabe en el disco de destino.", naranja()) }
+                else if s.nube && en_la_nube(s, s.mu_de) { ("Google Drive puede estar copiando esta carpeta. Ponlo en pausa antes de mudarla.", naranja()) }
+                else { ("El original no se borra: se queda guardado hasta que liberes su espacio.", gris()) }
+            v.text_box("q", texto, .Fixed(ancho - 42.0 - 200.0), .Hug, v.style(ui.Style { font: ui.Font { line_height: 19.0, ..letra(NORMAL, false) }, color: .Some(c) }))
+            v.space()
+            boton(mut v, "ok", "Mudar carpeta", .Mudar, .Principal, s.ocupado() || s.impedimento is .Some(_) || mu_peso is .None || sin_sitio || s.mu_de.len() < 4 || s.mu_a.len() < 4)
+        }
+    }
+}
+
+fn en_la_nube(s: App, r: str) -> bool {
+    let x = r.lower()
+    for c in ["documents", "desktop", "downloads"] { if x.starts_with("${s.usuario.lower()}\\${c}") { return true } }
+    false
+}
+
+/// Cómo quedará un disco después de mudar: la cifra de ahora, la de luego y la tira.
+fn queda(mut v: ui.View<Msg>, key: str, d: trasvase.discos.Volumen, luego: u64, w: f32, detras: ui.Color) {
+    v.col(key, ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+        v.row("t", ui.Box { gap: 10.0 }) { mut v =>
+            di(mut v, "n", nombre_disco(d), NORMAL, blanco(), true)
+            v.space()
+            di(mut v, "a", "${trasvase.texto.peso(d.libre)} libres", NORMAL, tenue())
+            v.canvas("f", ui.Size { w: 14.0, h: 14.0 }) { mut p, _t =>
+                let st = ui.canvas.StrokeStyle { width: 1.5, ink: gris(), caps: 1 }
+                p.line(ui.canvas.Pt.new(1.0, 8.0), ui.canvas.Pt.new(12.0, 8.0), st)
+                p.line(ui.canvas.Pt.new(8.0, 4.0), ui.canvas.Pt.new(12.0, 8.0), st)
+                p.line(ui.canvas.Pt.new(8.0, 12.0), ui.canvas.Pt.new(12.0, 8.0), st)
+            }
+            v.decorative()
+            di(mut v, "l", trasvase.texto.peso(luego), NORMAL, if luego > d.libre { azul_claro() } else { blanco() }, true)
+        }
+        let usado = d.total - d.libre
+        let partes: Vec<(f64, ui.Color)> = if luego >= d.libre {
+            let suelta = luego - d.libre
+            [((usado - (if suelta > usado { usado } else { suelta })).to_f64(), tinta(0xD0D0D0)), (suelta.to_f64(), tinta(0x35467C))]
+        } else {
+            [(usado.to_f64(), tinta(0xD0D0D0)), ((d.libre - luego).to_f64(), azul())]
+        }
+        tira(mut v, "s", w, 14.0, partes, d.total.to_f64(), detras)
+    }
+}

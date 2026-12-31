@@ -1,0 +1,162 @@
+/// Recorre carpetas en paralelo, un nivel cada vez, sin seguir enlaces.
+namespace trasvase.arbol
+
+@derive(Eq)
+pub struct Archivo { rel: str, tam: u64, fecha: u64, atr: u32 }
+
+@derive(Eq)
+pub struct Carpeta { rel: str, creada: u64, fecha: u64, atr: u32 }
+
+/// Un enlace (unión o enlace simbólico) se copia como enlace, nunca como su contenido.
+@derive(Eq)
+pub struct Enlace { rel: str, carpeta: bool }
+
+@derive(Eq)
+pub struct Entrada { nombre: str, tam: u64, creado: u64, fecha: u64, atr: u32, enlace: bool }
+
+pub struct Arbol {
+    carpetas: Vec<Carpeta>
+    archivos: Vec<Archivo>
+    enlaces: Vec<Enlace>
+    fallos: Vec<trasvase.win.Fallo>
+    bytes: u64
+}
+
+pub fn Arbol.vacio() -> Arbol { Arbol { carpetas: [], archivos: [], enlaces: [], fallos: [], bytes: 0 } }
+
+priv const ETIQUETA_UNION: u32 = 0xA000_0003
+priv const ETIQUETA_SIMBOLICO: u32 = 0xA000_000C
+
+/// Lo que hay directamente dentro de una carpeta. Una carpeta vacía no es un error.
+pub fn listar(ruta: str) -> Vec<Entrada> needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let out: Vec<Entrada> = []
+    let d: Vec<u8> = Vec.filled(trasvase.win.TAM_FIND, 0)
+    let patron = trasvase.win.ancha(trasvase.win.unir(ruta, "*"))
+    let h = trasvase.win.Sys.buscar(patron, 1, mut d, 0, .None, 2)
+    if h == trasvase.win.SIN_HANDLE {
+        let e = trasvase.win.Sys.ultimo_error()
+        if e == 2 { return out }
+        fail trasvase.win.Fallo { codigo: e, ruta: ruta.clone() }
+    }
+    let nombre: Vec<u16> = Vec.filled(260, 0)
+    let e: u32 = loop {
+        for i in 0..260u64 {
+            let u = trasvase.win.u16_en(d, 44 + i * 2)
+            nombre[i] = u
+            if u == 0 { break }
+        }
+        let n = trasvase.win.texto(nombre)
+        if n != "." && n != ".." {
+            let atr = trasvase.win.u32_en(d, 0)
+            let etiqueta = trasvase.win.u32_en(d, 36)
+            out.push(Entrada {
+                nombre: n
+                tam: (trasvase.win.u32_en(d, 28).to_u64() << 32) | trasvase.win.u32_en(d, 32).to_u64()
+                creado: trasvase.win.u64_en(d, 4), fecha: trasvase.win.u64_en(d, 20), atr
+                enlace: atr & trasvase.win.ATR_ENLACE != 0 && (etiqueta == ETIQUETA_UNION || etiqueta == ETIQUETA_SIMBOLICO)
+            })
+        }
+        if trasvase.win.Sys.siguiente(h, mut d) == 0 { break trasvase.win.Sys.ultimo_error() }
+    }
+    let _ = trasvase.win.Sys.cerrar_busqueda(h)
+    if e != 18 { fail trasvase.win.Fallo { codigo: e, ruta: ruta.clone() } }
+    out
+}
+
+pub fn Entrada.es_carpeta(e: Entrada) -> bool { e.atr & trasvase.win.ATR_CARPETA != 0 }
+
+pub fn junto(base: str, n: str) -> str { if base.is_empty() { n.clone() } else { "${base}\\${n}" } }
+
+struct Nivel { entradas: Vec<Entrada>, fallo: Option<trasvase.win.Fallo> }
+
+priv fn nivel(ruta: str) -> Nivel needs { trasvase.win.Sys } {
+    try { Nivel { entradas: listar(ruta)?, fallo: .None } } catch {
+        trasvase.win.Fallo { codigo, ruta } => Nivel { entradas: [], fallo: .Some(trasvase.win.Fallo { codigo, ruta }) }
+    }
+}
+
+/// Recorre `raiz` entera. `avisa` recibe los archivos y bytes vistos y dice si hay que seguir.
+pub fn recorrer(raiz: str, avisa: (u64, u64) -> bool) -> Option<Arbol> needs { trasvase.win.Sys, std.tasks.Tasks } {
+    let a = Arbol.vacio()
+    let frente: Vec<str> = [""]
+    while !frente.is_empty() {
+        let niveles = std.tasks.par_map_dynamic(frente, 8) { rel =>
+            nivel(if rel.is_empty() { raiz.clone() } else { trasvase.win.unir(raiz, rel) })
+        }
+        let sig: Vec<str> = []
+        for i in 0..frente.len() {
+            if niveles[i].fallo is .Some(f) { a.fallos.push(f.clone()) }
+            for e in niveles[i].entradas {
+                let rel = junto(frente[i], e.nombre)
+                if e.enlace {
+                    a.enlaces.push(Enlace { rel, carpeta: e.es_carpeta() })
+                } else if e.es_carpeta() {
+                    a.carpetas.push(Carpeta { rel: rel.clone(), creada: e.creado, fecha: e.fecha, atr: e.atr })
+                    sig.push(rel)
+                } else {
+                    a.bytes += e.tam
+                    a.archivos.push(Archivo { rel, tam: e.tam, fecha: e.fecha, atr: e.atr })
+                }
+            }
+        }
+        if !avisa(a.archivos.len(), a.bytes) { return .None }
+        frente = sig
+    }
+    .Some(a)
+}
+
+/// Una fila de la pantalla Espacio.
+@derive(Eq)
+pub struct Peso { nombre: str, bytes: u64, archivos: u64, carpeta: bool, enlace: bool, cerrada: bool }
+
+/// Cuánto pesa cada cosa que hay dentro de `raiz`. `avisa` recibe la lista a medio hacer cada
+/// pocas carpetas, para enseñarla mientras crece, y dice si hay que seguir.
+pub fn pesar(raiz: str, avisa: (Vec<Peso>, u64, u64) -> bool) -> Option<Vec<Peso>> needs { trasvase.win.Sys, std.tasks.Tasks } fails { trasvase.win.Fallo } {
+    let hijos = listar(raiz)?
+    let out: Vec<Peso> = []
+    let frente: Vec<(u64, str)> = []
+    for e in hijos {
+        if e.es_carpeta() && !e.enlace { frente.push((out.len(), trasvase.win.unir(raiz, e.nombre))) }
+        out.push(Peso {
+            nombre: e.nombre.clone(), bytes: if e.es_carpeta() { 0 } else { e.tam }
+            archivos: if e.es_carpeta() { 0 } else { 1 }, carpeta: e.es_carpeta(), enlace: e.enlace, cerrada: false
+        })
+    }
+    let vistos: u64 = 0
+    let bytes: u64 = 0
+    while !frente.is_empty() {
+        let sig: Vec<(u64, str)> = []
+        let desde: u64 = 0
+        while desde < frente.len() {
+            let hasta = std.num.min<u64>(desde + TANDA, frente.len())
+            let tanda = frente.slice(desde, hasta)
+            let niveles = std.tasks.par_map_dynamic(tanda, 8) { f => nivel(f.1) }
+            for i in 0..tanda.len() {
+                let k = tanda[i].0
+                if niveles[i].fallo is .Some(_) { out[k].cerrada = true }
+                for e in niveles[i].entradas {
+                    if e.enlace { continue }
+                    if e.es_carpeta() {
+                        sig.push((k, trasvase.win.unir(tanda[i].1, e.nombre)))
+                    } else {
+                        out[k].bytes += e.tam
+                        out[k].archivos += 1
+                        vistos += 1
+                        bytes += e.tam
+                    }
+                }
+            }
+            desde = hasta
+            if !avisa(out, vistos, bytes) { return .None }
+        }
+        frente = sig
+    }
+    ordenar(mut out)
+    .Some(out)
+}
+
+priv const TANDA: u64 = 2048
+
+pub fn ordenar(mut v: Vec<Peso>) {
+    v.sort_by { (x: Peso, y: Peso) -> std.Ordering => y.bytes.cmp(x.bytes) }
+}

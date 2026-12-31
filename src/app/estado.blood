@@ -1,0 +1,213 @@
+/// Lo que la ventana sabe en cada momento y lo que se le puede pedir.
+namespace trasvase.ventana
+
+@derive(Copy, Eq) pub enum Pagina { Discos, Espacio, Comparar, Trasvases, Mudanzas }
+@derive(Copy, Eq) pub enum Campo { De, A, MuDe, MuA }
+
+@derive(Eq)
+pub enum Msg {
+    Tic
+    Ir { p: Pagina }
+    Entrar { ruta: str }
+    Subir
+    MasFilas
+    Medir { letra: str }
+    AbrirExplorador { ruta: str }
+    Elegir { c: Campo }
+    Escribir { c: Campo, s: str }
+    Girar
+    AFondo { si: bool }
+    Comparar
+    Copiar
+    /// Actúa sobre las carpetas que se compararon, no sobre lo que pongan ahora los campos.
+    Arreglar { reemplazar: bool }
+    SelEntrar { ruta: str }
+    SelAceptar
+    SelCerrar
+    PrepararCopia { ruta: str }
+    PrepararMudanza { ruta: str }
+    NuevaMudanza { manual: bool }
+    CerrarNueva
+    Mudar
+    Enlazar
+    Confirmar { origen: str }
+    NoConfirmar
+    Liberar { m: trasvase.mudanza.Mudanza, forzar: bool }
+    Devolver { m: trasvase.mudanza.Mudanza }
+    Seguir { m: trasvase.mudanza.Mudanza }
+    Olvidar { m: trasvase.mudanza.Mudanza }
+    Pausar
+    Cancelar
+    CerrarAviso
+    QuiereCerrar
+}
+
+/// Foto del trabajo en marcha, ya resumida para dibujarla.
+pub struct Foto {
+    fase: trasvase.copia.Fase = .Nada
+    solo_mirar: bool = false
+    releyendo: bool = false
+    a_fondo: bool = true
+    de: str = ""
+    a: str = ""
+    celdas: Vec<u8> = []
+    por_celda: u64 = 1
+    cuenta: [u64; 8] = [0; 8]
+    vistos: u64 = 0
+    bytes: u64 = 0
+    hechos: u64 = 0
+    por_hacer: u64 = 0
+    problemas: Vec<trasvase.copia.Problema> = []
+    n_problemas: u64 = 0
+    sobran: u64 = 0
+    actual: str = ""
+    pausa: bool = false
+    /// Bytes por segundo, suavizado para que la cifra no baile.
+    ritmo: f64 = 0.0
+    antes_hechos: u64 = 0
+    antes_ns: u64 = 0
+}
+
+pub struct Guardado { ruta: str, pesos: Vec<trasvase.arbol.Peso> }
+
+pub const CELDAS: u64 = 1000
+
+pub struct App {
+    pagina: Pagina = .Discos
+    volumenes: Vec<trasvase.discos.Volumen> = []
+    velocidades: Vec<trasvase.taller.Velocidad> = []
+    midiendo: str = ""
+    ruta: str = ""
+    pesando: str = ""
+    pesos: Vec<trasvase.arbol.Peso> = []
+    pesos_de: str = ""
+    pesos_fallo: str = ""
+    vistos: u64 = 0
+    bytes: u64 = 0
+    tope_filas: u64 = 60
+    /// Lo ya pesado, para que volver atrás no obligue a esperar.
+    guardados: Vec<Guardado> = []
+    de_memoria: bool = false
+    de: str = ""
+    a: str = ""
+    a_fondo: bool = true
+    nueva: bool = false
+    manual: bool = false
+    mu_de: str = ""
+    mu_a: str = ""
+    impedimento: Option<str> = .None
+    filas: Vec<trasvase.taller.Fila> = []
+    /// Origen de la mudanza cuyo borrado se está confirmando. Va por ruta: las filas cambian de sitio.
+    confirmando: str = ""
+    forzable: str = ""
+    forzable_n: u64 = 0
+    selector: Option<Campo> = .None
+    sel_ruta: str = ""
+    sel_carpetas: Vec<str> = []
+    sel_fallo: str = ""
+    moviendo: Option<trasvase.taller.Orden> = .None
+    aviso: str = ""
+    aviso_bien: bool = true
+    foto: Foto = Foto {}
+    /// Pantalla que pidió el trabajo: sólo ahí se enseña su mapa.
+    foto_de: Pagina = .Discos
+    /// Ya se ha avisado de que hay un trabajo en marcha: el segundo intento de cerrar vale.
+    avisado: bool = false
+    rev: u64 = 0
+    usuario: str = ""
+    nube: bool = false
+}
+
+pub fn App.ocupado(s: App) -> bool { s.moviendo is .Some(_) }
+
+pub fn App.volumen(s: App, ruta: str) -> Option<trasvase.discos.Volumen> {
+    for v in s.volumenes { if ruta.len() > 0 && ruta.upper().starts_with(v.letra) { return .Some(v.clone()) } }
+    .None
+}
+
+/// Lo que pesa una carpeta, si ya se ha contado.
+pub fn App.peso_de(s: App, ruta: str) -> Option<u64> {
+    for g in s.guardados {
+        if g.ruta.lower() == ruta.lower() {
+            let n: u64 = 0
+            for p in g.pesos { n += p.bytes }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn nombre_disco(v: trasvase.discos.Volumen) -> str {
+    let n = if !v.nombre.is_empty() { v.nombre.clone() } else if v.letra == "C" { "Windows" } else { "Disco" }
+    "${n} (${v.letra}:)"
+}
+
+/// Porcentaje hecho, sin llegar nunca a 100 antes de haber terminado de verdad.
+pub fn Foto.tanto(f: Foto) -> u64 {
+    if f.fase is .Terminado { return 100 }
+    if f.por_hacer == 0 { return 0 }
+    let p = f.hechos * 100 / f.por_hacer
+    if p > 99 { 99 } else { p }
+}
+
+/// Resume la marcha en mil celdas. En cada una manda lo peor que tenga dentro.
+pub fn Foto.tomar(mut f: Foto, m: trasvase.copia.Marcha, a_medias: u64, pausa: bool, ahora: u64) {
+    if f.fase is .Contando && !(m.fase is .Contando) || f.de != m.de || f.a != m.a {
+        f.ritmo = 0.0
+        f.antes_hechos = 0
+        f.antes_ns = 0
+    }
+    f.fase = m.fase
+    f.solo_mirar = m.solo_mirar
+    f.releyendo = m.releyendo
+    f.a_fondo = m.a_fondo
+    f.de = m.de.clone()
+    f.a = m.a.clone()
+    f.cuenta = m.cuenta
+    f.vistos = m.vistos
+    f.bytes = m.bytes
+    f.sobran = m.sobran.len()
+    f.actual = m.actual.clone()
+    f.pausa = pausa
+    f.hechos = if m.por_comprobar > 0 && m.solo_mirar { m.comprobados } else { m.copiados + m.comprobados }
+    if m.fase is .Trabajando { f.hechos += a_medias }
+    f.por_hacer = if m.solo_mirar { if m.por_comprobar > 0 { m.por_comprobar } else { m.bytes } } else { m.bytes + m.por_comprobar }
+    if m.fase is .Trabajando && !pausa {
+        if f.antes_ns == 0 || f.hechos < f.antes_hechos {
+            f.antes_ns = ahora
+            f.antes_hechos = f.hechos
+        } else if ahora - f.antes_ns >= 500_000_000 {
+            let v = (f.hechos - f.antes_hechos).to_f64() * 1_000_000_000.0 / (ahora - f.antes_ns).to_f64()
+            f.ritmo = if f.ritmo == 0.0 { v } else { f.ritmo * 0.7 + v * 0.3 }
+            f.antes_ns = ahora
+            f.antes_hechos = f.hechos
+        }
+    }
+    let n = m.estados.len()
+    let k = if n < CELDAS { n } else { CELDAS }
+    f.por_celda = if n <= CELDAS { 1 } else { (n + CELDAS - 1) / CELDAS }
+    f.celdas = Vec.filled(k, 0)
+    for i in 0..n {
+        let c = i * k / n
+        if gravedad(m.estados[i]) > gravedad(f.celdas[c]) || i * k % n < k { f.celdas[c] = m.estados[i] }
+    }
+    f.n_problemas = m.problemas.len()
+    f.problemas = []
+    for p in m.problemas {
+        if f.problemas.len() >= 200 { break }
+        f.problemas.push(p.clone())
+    }
+}
+
+fn gravedad(e: u8) -> u8 {
+    match e {
+        6 => 7
+        4 => 6
+        5 => 5
+        2 => 4
+        1 => 3
+        0 => 2
+        7 => 1
+        _ => 0
+    }
+}

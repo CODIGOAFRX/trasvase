@@ -1,0 +1,206 @@
+/// Piezas de la interfaz. El color vivo sólo aparece en los datos; lo demás es negro, blanco y gris.
+namespace trasvase.ventana
+
+pub fn tinta(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+pub fn blanco() -> ui.Color { tinta(0xFAFAFA) }
+pub fn gris() -> ui.Color { tinta(0xAEAEAE) }
+pub fn tenue() -> ui.Color { tinta(0x8F8F8F) }
+pub fn fondo() -> ui.Color { tinta(0x0C0C0C) }
+pub fn panel() -> ui.Color { tinta(0x161616) }
+pub fn alto() -> ui.Color { tinta(0x242424) }
+pub fn filete() -> ui.Color { tinta(0x2B2B2B) }
+pub fn azul() -> ui.Color { tinta(0x5F7EE0) }
+pub fn azul_claro() -> ui.Color { tinta(0x7C9CFF) }
+pub fn rojo() -> ui.Color { tinta(0xF0584C) }
+pub fn naranja() -> ui.Color { tinta(0xFF8A00) }
+
+/// Un color por carpeta, en el orden en que salen.
+pub fn de_carpeta(i: u64) -> ui.Color {
+    match i % 8 {
+        0 => tinta(0xEA64F5)
+        1 => tinta(0xF5D04A)
+        2 => tinta(0x9A7BFF)
+        3 => tinta(0x35C5F0)
+        4 => tinta(0x22B573)
+        5 => tinta(0xB4E61E)
+        6 => tinta(0xFF9EC7)
+        _ => tinta(0x7FE0C8)
+    }
+}
+
+/// Consolas, que viene con todos los Windows. Los huecos 0 a 15 son de la biblioteca.
+pub const LETRA: u8 = 16
+pub const LETRA_FUERTE: u8 = 17
+pub const NORMAL: f32 = 13.0
+/// Ancho de un carácter de Consolas respecto a su tamaño.
+pub const PASO: f32 = 0.55
+
+pub fn letra(tam: f32, fuerte: bool) -> ui.Font { ui.Font.sized(tam, if fuerte { LETRA_FUERTE } else { LETRA }) }
+
+pub fn di(mut v: ui.View<Msg>, key: str, s: str, tam: f32, c: ui.Color, fuerte: bool = false) {
+    let st = v.style(ui.Style { font: letra(tam, fuerte), color: .Some(c) })
+    v.text(key, s, st)
+}
+
+/// Texto alineado a la derecha dentro de una columna fija.
+pub fn di_fijo(mut v: ui.View<Msg>, key: str, s: str, ancho: f32, c: ui.Color, derecha: bool = false, fuerte: bool = false) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(NORMAL, if fuerte { LETRA_FUERTE } else { LETRA }, if derecha { .Right } else { .Left }), color: .Some(c) })
+    v.text_box(key, trasvase.texto.recortar(s, (ancho / (NORMAL * PASO)).to_u64()), .Fixed(ancho), .Hug, st)
+}
+
+/// «Título. Y lo que lo completa, en gris.»
+pub fn titulo(mut v: ui.View<Msg>, key: str, fuerte: str, resto: str, tam: f32) {
+    v.row(key, ui.Box { w: .Hug, align: .Baseline, gap: tam * PASO }) { mut v =>
+        di(mut v, "a", "${fuerte}.", tam, blanco(), true)
+        v.describe_heading()
+        if !resto.is_empty() { di(mut v, "b", resto, tam, gris()) }
+    }
+}
+
+@derive(Copy, Eq) pub enum Clase { Principal, Normal, Callado, Peligro }
+
+pub fn boton(mut v: ui.View<Msg>, key: str, texto: str, move msg: Msg, clase: Clase = .Normal, apagado: bool = false) {
+    let (bg, encima, apretado, color, borde) = match clase {
+        .Principal => (blanco(), tinta(0xE2E2E2), tinta(0xC9C9C9), fondo(), blanco())
+        .Normal => (panel(), alto(), tinta(0x303030), blanco(), filete())
+        .Callado => (ui.Color.clear(), alto(), tinta(0x303030), gris(), ui.Color.clear())
+        .Peligro => (rojo(), tinta(0xF47468), tinta(0xD8463B), fondo(), rojo())
+    }
+    let st = v.style(ui.Style {
+        font: letra(NORMAL, clase is .Principal | .Peligro), color: .Some(color), hover_color: if clase is .Callado { .Some(blanco()) } else { .None }
+        bg: .Some(bg), hover_bg: .Some(encima), pressed_bg: .Some(apretado), border_w: 1.0, border: .Some(borde)
+        pad: ui.Insets.xy(14.0, 9.0), opacity: if apagado { 0.4 } else { 1.0 }, transition: .Curve(motion.SWIFT.enter)
+    })
+    if apagado {
+        // Apagado se ve, pero no responde ni entra en el recorrido del teclado.
+        v.row(key, ui.Box { w: .Hug, style: st }) { mut v => v.text("t", texto, v.style(ui.Style { font: letra(NORMAL, clase is .Principal | .Peligro), color: .Some(color) })) }
+    } else {
+        v.button_styled(key, texto, st, move msg)
+    }
+}
+
+/// Barra fina de proporción. `parte` va de 0 a 1.
+pub fn carril(mut v: ui.View<Msg>, key: str, ancho: f32, parte: f32, c: ui.Color, alto_pt: f32 = 5.0) {
+    let hasta = std.num.clamp<f32>(parte, 0.0, 1.0)
+    v.stack(key, ui.Box { w: .Fixed(ancho), h: .Fixed(alto_pt), style: v.style(ui.Style { bg: .Some(filete()) }) }) { mut v =>
+        v.decorative()
+        let lleno = v.spring("lleno", hasta, motion.REFLOW)
+        if lleno > 0.001 {
+            let w = if lleno * ancho < 2.0 { 2.0 } else { lleno * ancho }
+            v.rect("i", ui.Box { w: .Fixed(w), h: .Fixed(alto_pt), style: v.style(ui.Style { bg: .Some(c) }) })
+        }
+    }
+}
+
+/// Fondo de puntos: lo que está vacío. Son rayas de un punto cortadas con el color de detrás.
+pub fn puntos(mut v: ui.View<Msg>, key: str, w: f32, h: f32, detras: ui.Color) {
+    v.canvas(key, ui.Size { w, h }) { mut c, _t =>
+        let y: f32 = 2.5
+        while y < h {
+            c.line(ui.canvas.Pt.new(2.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: tinta(0x5A5A5A) })
+            y += 6.0
+        }
+        let x: f32 = 5.5
+        while x < w + 3.0 {
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 5.0, ink: detras })
+            x += 6.0
+        }
+    }
+    v.decorative()
+}
+
+/// Tira de un disco: lo ocupado a color y lo libre en puntos.
+pub fn tira(mut v: ui.View<Msg>, key: str, ancho: f32, h: f32, partes: Vec<(f64, ui.Color)>, total: f64, detras: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed(ancho), h: .Fixed(h), gap: 1.0 }) { mut v =>
+        v.decorative()
+        let queda = ancho
+        for i in 0..partes.len() {
+            let w = (partes[i].0 / std.num.max<f64>(total, 1.0)).to_f32() * ancho - 1.0
+            if w >= 1.5 && queda - w > 0.0 {
+                queda -= w + 1.0
+                v.rect("p${i}", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(partes[i].1), animate: true }) })
+            }
+        }
+        if queda > 6.0 { puntos(mut v, "libre", queda, h, detras) }
+    }
+}
+
+pub fn caja(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.xy(14.0, 10.0) })
+}
+
+/// Una ruta que se puede escribir o elegir con el botón.
+pub fn ruta(mut v: ui.View<Msg>, key: str, rotulo: str, valor: str, pie: str, c: Campo, apagado: bool) {
+    v.col(key, ui.Box { gap: 7.0 }) { mut v =>
+        di(mut v, "r", rotulo, NORMAL, gris())
+        v.row("f", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let st = v.style(ui.Style { font: letra(NORMAL, false), color: .Some(if valor.is_empty() { tenue() } else { blanco() }), pressed_border: .Some(azul_claro()), caret_ink: .Some(blanco()), bg: .Some(fondo()), border_w: 1.0, border: .Some(filete()), hover_border: .Some(tinta(0x4A4A4A)), pad: ui.Insets.xy(12.0, 9.0) })
+            v.field("t", "Escribe la ruta o elígela", valor, ui.FieldSpec { h: .Fixed(37.0), style: st }) { move s => Msg.Escribir { c, s: move s } }
+            v.describe_label(rotulo)
+            boton(mut v, "e", "Elegir", .Elegir { c }, .Normal, apagado)
+        }
+        di(mut v, "p", if pie.is_empty() { " " } else { trasvase.texto.recortar(pie, 60) }, NORMAL, tenue())
+    }
+}
+
+/// Dos opciones excluyentes con la marca que se desliza de una a otra.
+pub fn opcion(mut v: ui.View<Msg>, key: str, a: str, b: str, primera: bool) {
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(panel()), border_w: 1.0, border: .Some(filete()), pad: ui.Insets.all(2.0) }) }) { mut v =>
+        for i in 0..2u64 {
+            let puesta = (i == 0) == primera
+            v.stack("o${i}", ui.Box { w: .Hug }) { mut v =>
+                let st = v.style(ui.Style { font: letra(NORMAL, false), color: .Some(if puesta { blanco() } else { tenue() }), hover_color: .Some(blanco()), bg: .Some(if puesta { alto() } else { ui.Color.clear() }), pad: ui.Insets.xy(12.0, 6.0), transition: .Curve(motion.SNAP.enter) })
+                v.button_styled("b", if i == 0 { a } else { b }, st, .AFondo { si: i == 0 })
+                v.describe_radio(puesta)
+            }
+        }
+    }
+}
+
+pub fn color_celda(e: u8) -> ui.Color {
+    match e {
+        3 => azul()
+        2 => blanco()
+        1 => gris()
+        7 => tinta(0x35467C)
+        4 | 6 => rojo()
+        5 => naranja()
+        _ => tinta(0x1D1D1D)
+    }
+}
+
+/// El mapa: cada celda es un grupo de archivos. Se dibuja por tramos del mismo color y encima
+/// van los cortes verticales, así mil celdas cuestan unas decenas de piezas.
+pub fn mapa(mut v: ui.View<Msg>, key: str, ancho: f32, celdas: Vec<u8>, a_fondo: bool, etiqueta: str) {
+    let cols: u64 = 40
+    let n = celdas.len()
+    let filas: u64 = if n == 0 { 1 } else { (n + cols - 1) / cols }
+    let paso = (ancho + 3.0) / cols.to_f32()
+    let alto_fila: f32 = 14.0
+    v.stack(key, ui.Box { w: .Fixed(ancho), h: .Fixed(alto_fila * filas.to_f32() - 3.0) }) { mut v =>
+        v.describe_image(etiqueta)
+        v.col("filas", ui.Box { gap: 3.0 }) { mut v =>
+            for f in 0..filas {
+                v.row_ix(f, ui.Box { h: .Fixed(11.0) }) { mut v =>
+                    let c: u64 = 0
+                    while c < cols {
+                        let e = de(celdas, f * cols + c)
+                        let hasta = c + 1
+                        while hasta < cols && de(celdas, f * cols + hasta) == e && (f * cols + hasta < n || f * cols + c >= n) { hasta += 1 }
+                        let w = (hasta - c).to_f32() * paso
+                        v.rect("t${c}", ui.Box { w: .Fixed(w), h: .Fixed(11.0), style: v.style(ui.Style { bg: .Some(if f * cols + c >= n { fondo() } else { color_celda(if e == 3 && !a_fondo { 7 } else { e }) }) }) })
+                        c = hasta
+                    }
+                }
+            }
+        }
+        v.canvas("cortes", ui.Size { w: ancho, h: alto_fila * filas.to_f32() }) { mut p, _t =>
+            for i in 1..=cols {
+                let x = i.to_f32() * paso - 1.5
+                p.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, alto_fila * filas.to_f32()), ui.canvas.StrokeStyle { width: 3.0, ink: fondo() })
+            }
+        }
+    }
+}
+
+fn de(celdas: Vec<u8>, i: u64) -> u8 { if i < celdas.len() { celdas[i] } else { 0 } }

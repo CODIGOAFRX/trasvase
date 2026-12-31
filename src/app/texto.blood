@@ -1,0 +1,62 @@
+/// Números y tiempos escritos como se leen en español.
+namespace trasvase.texto
+
+pub fn miles(n: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    let l = s.len()
+    for i in 0..l {
+        if i > 0 && (l - i) % 3 == 0 { out.push(".") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+fn decimal(x: f64) -> str {
+    let d = (x * 10.0 + 0.5).to_u64()
+    if d >= 1000 { "${miles((d + 5) / 10)}" } else { "${d / 10},${d % 10}" }
+}
+
+/// Como el Explorador de Windows: 1 GB son 1.024 MB.
+pub fn peso(b: u64) -> str {
+    let x = b.to_f64()
+    if b >= 1_099_511_627_776 { "${decimal(x / 1_099_511_627_776.0)} TB" }
+    else if b >= 1_073_741_824 { "${decimal(x / 1_073_741_824.0)} GB" }
+    else if b >= 1_048_576 { "${decimal(x / 1_048_576.0)} MB" }
+    else if b >= 1024 { "${b / 1024} KB" }
+    else if b == 1 { "1 byte" }
+    else { "${b} bytes" }
+}
+
+pub fn cuantos(n: u64, uno: str, varios: str) -> str { if n == 1 { "1 ${uno}" } else { "${miles(n)} ${varios}" } }
+
+pub fn duracion(s: u64) -> str {
+    if s < 60 { "${s} s" }
+    else if s < 3600 { "${s / 60} min ${s % 60} s" }
+    else { "${s / 3600} h ${(s % 3600) / 60} min" }
+}
+
+/// Recorta por el centro para que se vean el disco y el final, que es lo que distingue una ruta.
+pub fn recortar(s: str, max: u64) -> str {
+    let marcas: Vec<u64> = []
+    for i in 0..s.len() { if s.is_char_boundary(i) { marcas.push(i) } }
+    let n = marcas.len()
+    if n <= max || max < 8 { return s.clone() }
+    let izq = max / 3
+    let der = max - izq - 1
+    "${s[0..marcas[izq]]}…${s[marcas[n - der]..s.len()]}"
+}
+
+/// «31 dic», a partir de segundos desde 1970.
+pub fn dia(seg: i64) -> str {
+    let z = seg / 86_400 + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 2 } else { mp - 10 }
+    let meses: [str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"]
+    "${d} ${meses[m.to_u64()]}"
+}

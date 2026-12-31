@@ -1,0 +1,473 @@
+/// Copiar, comparar y comprobar. Las tres cosas son el mismo recorrido: mirar cada archivo
+/// del origen, decidir qué hacer con él y dejar escrito cómo ha quedado.
+namespace trasvase.copia
+
+pub const PENDIENTE: u8 = 0
+pub const COPIANDO: u8 = 1
+pub const COMPROBANDO: u8 = 2
+pub const IDENTICO: u8 = 3
+pub const FALTA: u8 = 4
+pub const DISTINTO: u8 = 5
+pub const FALLIDO: u8 = 6
+/// Ya está en el destino, pero aún no se ha releído.
+pub const COPIADO: u8 = 7
+
+/// Hasta que un archivo no está entero lleva este final, para no confundirlo nunca con uno bueno.
+pub const PARCIAL: str = ".trasvase-parcial"
+
+pub struct Tarea {
+    de: str
+    a: str
+    /// No escribe nada: sólo dice qué falta y qué es distinto.
+    solo_mirar: bool = false
+    /// Sustituye en el destino lo que sea distinto. Si no, lo deja como está y lo cuenta.
+    reemplazar: bool = false
+    /// Lee los dos archivos enteros. Si no, se fía del tamaño y la fecha.
+    a_fondo: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum Fase { Nada, Contando, Trabajando, Terminado, Cancelado, SinSitio { faltan: u64 }, SinOrigen { codigo: u32 } }
+
+@derive(Eq)
+pub struct Problema { rel: str, estado: u8, codigo: u32, tam: u64 }
+
+/// Lo que se ve desde fuera mientras se trabaja.
+pub struct Marcha {
+    de: str = ""
+    a: str = ""
+    solo_mirar: bool = false
+    releyendo: bool = false
+    a_fondo: bool = true
+    fase: Fase = .Nada
+    estados: Vec<u8> = []
+    problemas: Vec<Problema> = []
+    sobran: Vec<str> = []
+    vistos: u64 = 0
+    bytes: u64 = 0
+    copiados: u64 = 0
+    comprobados: u64 = 0
+    por_comprobar: u64 = 0
+    cuenta: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    huecos: [bool; 32] = [false; 32]
+    actual: str = ""
+}
+
+/// Memoria que comparten la ventana, los hilos y Windows mientras copia: cancelar, pausar,
+/// y por cada hilo los bytes que lleva del archivo que tiene entre manos.
+@derive(Copy)
+pub struct Mando { priv dir: u64 }
+
+priv const HUECOS: u64 = 32
+priv const TROZO: u64 = 1_048_576
+priv const TAM_MANDO: u64 = 4096 + HUECOS * 2 * TROZO
+
+pub fn Mando.nuevo() -> Mando needs { trasvase.win.Sys } {
+    Mando { dir: trasvase.win.direccion(trasvase.win.Sys.reservar(.None, TAM_MANDO, 0x3000, 4)) }
+}
+
+fn leer_u64(dir: u64) -> u64 needs { trasvase.win.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = trasvase.win.Sys.sacar(mut b, trasvase.win.puntero(dir), std.ffi.CSize.from_u64(8))
+    trasvase.win.u64_en(b, 0)
+}
+
+fn poner_u64(dir: u64, x: u64) needs { trasvase.win.Sys } {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = ((x >> (i * 8)) & 0xFF).to_u8() }
+    let _ = trasvase.win.Sys.meter(trasvase.win.puntero(dir), b, std.ffi.CSize.from_u64(8))
+}
+
+pub fn Mando.cancelar(m: Mando) needs { trasvase.win.Sys } { poner_u64(m.dir, 1) }
+pub fn Mando.pausar(m: Mando, si: bool) needs { trasvase.win.Sys } { poner_u64(m.dir + 8, if si { 1 } else { 0 }) }
+pub fn Mando.cancelado(m: Mando) -> bool needs { trasvase.win.Sys } { leer_u64(m.dir) != 0 }
+pub fn Mando.en_pausa(m: Mando) -> bool needs { trasvase.win.Sys } { leer_u64(m.dir + 8) != 0 }
+pub fn Mando.limpiar(m: Mando) needs { trasvase.win.Sys } {
+    for i in 0..(2 + HUECOS) { poner_u64(m.dir + i * 8, 0) }
+}
+/// Bytes de los archivos que están a medias ahora mismo.
+pub fn Mando.a_medias(m: Mando) -> u64 needs { trasvase.win.Sys } {
+    let s: u64 = 0
+    for i in 0..HUECOS { s += leer_u64(m.dir + 16 + i * 8) }
+    s
+}
+fn Mando.esperar(m: Mando) needs { trasvase.win.Sys } {
+    while m.en_pausa() && !m.cancelado() { trasvase.win.Sys.dormir(60) }
+}
+
+/// Windows llama aquí cada poco mientras copia un archivo grande.
+@target(os: "windows")
+@c_fn("trasvase_avance")
+pub fn trasvase_avance(
+    _total: i64, hechos: i64, _tam_flujo: i64, _bytes_flujo: i64, _flujo: u32, _motivo: u32, _de: u64, _a: u64, casilla: u64,
+) -> u32 {
+    provide { trasvase.win.Sys } {
+        if casilla == 0 { return 0 }
+        poner_u64(casilla, hechos.to_u64())
+        let m = Mando { dir: casilla & ~0xFFFu64 }
+        m.esperar()
+        if m.cancelado() { 1 } else { 0 }
+    }
+}
+
+pub shareable extern service Avance {
+    @target(os: "windows")
+    @c_symbol("trasvase_avance")
+    fn funcion() -> std.ffi.CFn<fn(i64, i64, i64, i64, u32, u32, u64, u64, u64) -> u32>;
+}
+
+priv const COD_CANCELADO: u32 = 1235
+priv const COD_NUBE: u32 = 1
+/// Distinto, y además el del destino es más reciente: sustituirlo perdería lo último.
+pub const COD_MAS_NUEVO: u32 = 9001
+
+/// Lee los dos archivos enteros y dice si son iguales. El destino se lee sin pasar por la
+/// memoria de Windows: se comprueba lo que hay en el disco, no lo que se acaba de escribir.
+pub fn mismos_bytes(a: str, b: str, m: Mando, hueco: u64) -> bool needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let ha = abrir(a, trasvase.win.SECUENCIAL)?
+    let hb = abrir(b, trasvase.win.SIN_CACHE | trasvase.win.SECUENCIAL) catch {
+        trasvase.win.Fallo { codigo, ruta } => {
+            let _ = trasvase.win.Sys.cerrar(ha)
+            fail trasvase.win.Fallo { codigo, ruta }
+        }
+    }
+    defer {
+        let _ = trasvase.win.Sys.cerrar(ha)
+        let _ = trasvase.win.Sys.cerrar(hb)
+    }
+    let pa = m.dir + 4096 + hueco * 2 * TROZO
+    let pb = pa + TROZO
+    let hechos: u64 = 0
+    loop {
+        m.esperar()
+        if m.cancelado() { fail trasvase.win.Fallo { codigo: COD_CANCELADO, ruta: a.clone() } }
+        let na: u32 = 0
+        let nb: u32 = 0
+        if trasvase.win.Sys.leer(trasvase.win.puntero(ha), trasvase.win.puntero(pa), TROZO.to_u32(), mut na, .None) == 0 {
+            fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: a.clone() }
+        }
+        if trasvase.win.Sys.leer(trasvase.win.puntero(hb), trasvase.win.puntero(pb), TROZO.to_u32(), mut nb, .None) == 0 {
+            fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: b.clone() }
+        }
+        if na != nb { return false }
+        if na == 0 { return true }
+        let n = na.to_u64()
+        if trasvase.win.Sys.iguales(trasvase.win.puntero(pa), trasvase.win.puntero(pb), n) != n { return false }
+        hechos += n
+        poner_u64(m.dir + 16 + hueco * 8, hechos)
+    }
+}
+
+fn abrir(ruta: str, flags: u32) -> u64 needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let h = trasvase.win.Sys.abrir(trasvase.win.ancha(ruta), trasvase.win.LEER, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, flags, 0)
+    if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    h
+}
+
+/// Copia un archivo. Los grandes y los que sustituyen a otro van a un nombre provisional y sólo
+/// al terminar reciben el suyo. Los pequeños y nuevos van directos, que es el doble de rápido:
+/// si se va la luz a medias, la relectura lo caza.
+fn copiar_uno(de: str, a: str, tam: u64, nuevo: bool, m: Mando, hueco: u64) needs { trasvase.win.Sys, Avance } fails { trasvase.win.Fallo } {
+    if nuevo && tam <= TROZO {
+        if trasvase.win.Sys.copiar(trasvase.win.ancha(de), trasvase.win.ancha(a), Avance.funcion(), m.dir + 16 + hueco * 8, .None, 1) == 0 {
+            fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: de.clone() }
+        }
+        return
+    }
+    let tmp = trasvase.win.ancha("${a}${PARCIAL}")
+    let flags: u32 = if tam > 64 * TROZO { 0x1000 } else { 0 }
+    if trasvase.win.Sys.copiar(trasvase.win.ancha(de), tmp, Avance.funcion(), m.dir + 16 + hueco * 8, .None, flags) == 0 {
+        let e = trasvase.win.Sys.ultimo_error()
+        let _ = trasvase.win.Sys.poner_atributos(tmp, trasvase.win.ATR_NORMAL)
+        let _ = trasvase.win.Sys.borrar(tmp)
+        fail trasvase.win.Fallo { codigo: e, ruta: de.clone() }
+    }
+    let fin = trasvase.win.ancha(a)
+    if trasvase.win.Sys.mover(tmp, fin, 1) == 0 {
+        // Un destino de sólo lectura no deja que lo sustituyan hasta quitarle la marca.
+        let _ = trasvase.win.Sys.poner_atributos(fin, trasvase.win.ATR_NORMAL)
+        if trasvase.win.Sys.mover(tmp, fin, 1) == 0 {
+            let e = trasvase.win.Sys.ultimo_error()
+            let _ = trasvase.win.Sys.poner_atributos(tmp, trasvase.win.ATR_NORMAL)
+            let _ = trasvase.win.Sys.borrar(tmp)
+            fail trasvase.win.Fallo { codigo: e, ruta: a.clone() }
+        }
+    }
+}
+
+/// Copia un enlace tal cual, con el mismo punto de llegada.
+fn copiar_enlace(de: str, a: str, carpeta: bool) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let datos = trasvase.enlace.leer_crudo(de)?
+    trasvase.enlace.crear_crudo(a, datos, carpeta)?
+}
+
+/// ¿Es la misma fecha? FAT y exFAT redondean a dos segundos.
+pub fn misma_fecha(a: u64, b: u64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= 20_000_000
+}
+
+struct Previo { existe: bool, tam: u64, fecha: u64 }
+
+fn previos(a: trasvase.arbol.Arbol) -> std.Map<str, Previo> {
+    let m: std.Map<str, Previo> = std.Map.new()
+    for f in a.archivos { m.insert(clave(f.rel), Previo { existe: true, tam: f.tam, fecha: f.fecha }) }
+    m
+}
+
+/// Windows no distingue mayúsculas en las rutas.
+pub fn clave(rel: str) -> str { rel.lower() }
+
+
+fn anotar(t: view std.sync.Shared<std.sync.Mutex<Marcha>>, i: u64, estado: u8) {
+    std.sync.Shared.with_mutex(t) { mut x =>
+        let antes = x.estados[i]
+        x.cuenta[antes.to_u64()] -= 1
+        x.cuenta[estado.to_u64()] += 1
+        x.estados[i] = estado
+    }
+}
+
+fn tomar_hueco(t: view std.sync.Shared<std.sync.Mutex<Marcha>>) -> u64 {
+    std.sync.Shared.with_mutex(t) { mut x =>
+        for i in 0..HUECOS { if !x.huecos[i] { x.huecos[i] = true; break i } } else { 0 }
+    }
+}
+
+fn poner_fase(t: view std.sync.Shared<std.sync.Mutex<Marcha>>, f: Fase) { std.sync.Shared.with_mutex(t) { mut x => x.fase = f } }
+
+fn apuntar(t: view std.sync.Shared<std.sync.Mutex<Marcha>>, rel: str, codigo: u32) {
+    std.sync.Shared.with_mutex(t) { mut x =>
+        x.cuenta[6] += 1
+        x.problemas.push(Problema { rel: rel.clone(), estado: FALLIDO, codigo, tam: 0 })
+    }
+}
+
+/// Ejecuta la tarea y deja el resultado en `t`. Devuelve si todo ha quedado idéntico.
+pub fn ejecutar(tarea: Tarea, m: Mando, t: view std.sync.Shared<std.sync.Mutex<Marcha>>, hilos: u64) -> bool needs { trasvase.win.Sys, Avance, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex(t) { mut x =>
+        x = Marcha { de: tarea.de.clone(), a: tarea.a.clone(), solo_mirar: tarea.solo_mirar, a_fondo: tarea.a_fondo, fase: .Contando }
+    }
+    if trasvase.win.Sys.atributos(trasvase.win.ancha(tarea.de)) == trasvase.win.ATR_INVALIDO {
+        let codigo = trasvase.win.Sys.ultimo_error()
+        poner_fase(t, .SinOrigen { codigo })
+        return false
+    }
+    let visto = trasvase.arbol.recorrer(tarea.de, { (n: u64, b: u64) -> bool =>
+        std.sync.Shared.with_mutex(t) { mut x =>
+            x.vistos = n
+            x.bytes = b
+        }
+        !m.cancelado()
+    })
+    let .Some(origen) = visto else {
+        poner_fase(t, .Cancelado)
+        return false
+    }
+    let otro = trasvase.arbol.recorrer(tarea.a, { (_n: u64, _b: u64) -> bool => !m.cancelado() })
+    let .Some(destino) = otro else {
+        poner_fase(t, .Cancelado)
+        return false
+    }
+    let antes = previos(destino)
+
+    // Cuánto hay que escribir, para no empezar algo que no cabe.
+    let nuevos: u64 = 0
+    for f in origen.archivos {
+        match antes.get_view(clave(f.rel)) {
+            .Some(p) => if tarea.reemplazar && !(p.tam == f.tam && misma_fecha(p.fecha, f.fecha)) { nuevos += f.tam }
+            .None => nuevos += f.tam
+        }
+    }
+    if !tarea.solo_mirar {
+        let libre = libre_en(tarea.a)
+        // Medio giga de margen: un disco al 100 % da errores en otros programas.
+        if nuevos + 536_870_912 > libre {
+            poner_fase(t, .SinSitio { faltan: nuevos + 536_870_912 - libre })
+            return false
+        }
+    }
+
+    let n = origen.archivos.len()
+    let sobran: Vec<str> = []
+    let nuestros: std.Set<str> = std.Set.new()
+    for f in origen.archivos { let _ = nuestros.insert(clave(f.rel)) }
+    for f in destino.archivos { if !nuestros.contains(clave(f.rel)) { sobran.push(f.rel.clone()) } }
+    std.sync.Shared.with_mutex(t) { mut x =>
+        x.estados = Vec.filled(n, PENDIENTE)
+        x.cuenta[0] = n
+        x.vistos = n
+        x.bytes = origen.bytes
+        x.por_comprobar = if tarea.a_fondo { origen.bytes } else { 0 }
+        x.sobran = move sobran
+        for f in origen.fallos {
+            x.problemas.push(Problema { rel: f.ruta.clone(), estado: FALLIDO, codigo: f.codigo, tam: 0 })
+            x.cuenta[6] += 1
+        }
+        x.fase = .Trabajando
+    }
+
+    if !tarea.solo_mirar { crear_carpetas(tarea.a, origen, t) }
+
+    // Primero se copia todo y luego se relee todo. Releer cada archivo recién escrito obligaría
+    // al disco a vaciarse seis mil veces en vez de una.
+    pasada(false, tarea, origen, antes, m, t, hilos)
+    if tarea.a_fondo && !m.cancelado() {
+        std.sync.Shared.with_mutex(t) { mut x => x.releyendo = true }
+        pasada(true, tarea, origen, antes, m, t, hilos)
+    }
+    if m.cancelado() {
+        poner_fase(t, .Cancelado)
+        return false
+    }
+
+    if !tarea.solo_mirar {
+        for e in origen.enlaces {
+            let a = trasvase.win.unir(tarea.a, e.rel)
+            if trasvase.win.Sys.atributos(trasvase.win.ancha(a)) == trasvase.win.ATR_INVALIDO {
+                try { copiar_enlace(trasvase.win.unir(tarea.de, e.rel), a, e.carpeta)? } catch {
+                    trasvase.win.Fallo { codigo, .. } => apuntar(t, e.rel, codigo)
+                }
+            }
+        }
+        fechar_carpetas(tarea.a, origen)
+    }
+    poner_fase(t, .Terminado)
+    std.sync.Shared.with_mutex(t) { mut x => x.problemas.is_empty() }
+}
+
+fn pasada(
+    comprobar: bool, tarea: Tarea, origen: trasvase.arbol.Arbol, antes: std.Map<str, Previo>, m: Mando
+    t: view std.sync.Shared<std.sync.Mutex<Marcha>>, hilos: u64,
+) needs { trasvase.win.Sys, Avance, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(origen.archivos.len(), hilos) { i =>
+        m.esperar()
+        let toca = !comprobar || std.sync.Shared.with_mutex(t) { mut x => x.estados[i] == COPIADO }
+        if toca && !m.cancelado() {
+            let f = origen.archivos[i]
+            let hueco = tomar_hueco(t)
+            let (estado, codigo) = if comprobar {
+                releer(tarea, f, m, hueco, i, t)
+            } else {
+                traer(tarea, f, antes.get_view(clave(f.rel)), m, hueco, i, t)
+            }
+            poner_u64(m.dir + 16 + hueco * 8, 0)
+            std.sync.Shared.with_mutex(t) { mut x => x.huecos[hueco] = false }
+            anotar(t, i, estado)
+            if estado == FALTA || estado == DISTINTO || estado == FALLIDO {
+                std.sync.Shared.with_mutex(t) { mut x => x.problemas.push(Problema { rel: f.rel.clone(), estado, codigo, tam: f.tam }) }
+            }
+        }
+    }
+}
+
+/// Primera pasada: deja el archivo en el destino si hace falta y se puede.
+fn traer(
+    tarea: Tarea, f: trasvase.arbol.Archivo, previo: Option<view Previo>, m: Mando, hueco: u64, i: u64
+    t: view std.sync.Shared<std.sync.Mutex<Marcha>>,
+) -> (u8, u32) needs { trasvase.win.Sys, Avance } {
+    let igual_por_fuera = match previo { .Some(p) => p.tam == f.tam && misma_fecha(p.fecha, f.fecha), .None => false }
+    let hecho = if tarea.a_fondo { COPIADO } else { IDENTICO }
+    if igual_por_fuera {
+        std.sync.Shared.with_mutex(t) { mut x => x.copiados += f.tam }
+        return (hecho, 0)
+    }
+    if previo is .Some(p) && !tarea.reemplazar {
+        // El mismo contenido con otra fecha no es una diferencia que importe: lo dirá la relectura.
+        if !tarea.a_fondo || p.tam != f.tam { return (DISTINTO, reciente(p, f)) }
+        return (COPIADO, 0)
+    }
+    if tarea.solo_mirar { return if previo is .Some(p) { (DISTINTO, reciente(p, f)) } else { (FALTA, 0) } }
+    if f.atr & trasvase.win.ATR_EN_LA_NUBE != 0 { return (FALLIDO, COD_NUBE) }
+    anotar(t, i, COPIANDO)
+    std.sync.Shared.with_mutex(t) { mut x => x.actual = f.rel.clone() }
+    try {
+        copiar_uno(trasvase.win.unir(tarea.de, f.rel), trasvase.win.unir(tarea.a, f.rel), f.tam, previo is .None, m, hueco)?
+        std.sync.Shared.with_mutex(t) { mut x => x.copiados += f.tam }
+        (hecho, 0)
+    } catch {
+        trasvase.win.Fallo { codigo, .. } => if codigo == COD_CANCELADO || m.cancelado() { (PENDIENTE, 0) } else { (FALLIDO, codigo) }
+    }
+}
+
+fn reciente(p: Previo, f: trasvase.arbol.Archivo) -> u32 { if p.fecha > f.fecha && !misma_fecha(p.fecha, f.fecha) { COD_MAS_NUEVO } else { 0 } }
+
+/// Segunda pasada: lee los dos y decide.
+fn releer(
+    tarea: Tarea, f: trasvase.arbol.Archivo, m: Mando, hueco: u64, i: u64, t: view std.sync.Shared<std.sync.Mutex<Marcha>>,
+) -> (u8, u32) needs { trasvase.win.Sys, Avance } {
+    anotar(t, i, COMPROBANDO)
+    std.sync.Shared.with_mutex(t) { mut x => x.actual = f.rel.clone() }
+    try {
+        let de = trasvase.win.unir(tarea.de, f.rel)
+        let a = trasvase.win.unir(tarea.a, f.rel)
+        let bien = mismos_bytes(de, a, m, hueco)?
+        if !bien && tarea.reemplazar && !tarea.solo_mirar {
+            // Por fuera parecía igual (mismo tamaño y fecha) y por dentro no: se copia y se relee otra vez.
+            anotar(t, i, COPIANDO)
+            copiar_uno(de, a, f.tam, false, m, hueco)?
+            anotar(t, i, COMPROBANDO)
+            bien = mismos_bytes(de, a, m, hueco)?
+        }
+        std.sync.Shared.with_mutex(t) { mut x => x.comprobados += f.tam }
+        if bien { (IDENTICO, 0) } else { (DISTINTO, 0) }
+    } catch {
+        trasvase.win.Fallo { codigo, .. } => if codigo == COD_CANCELADO || m.cancelado() { (COPIADO, 0) } else { (FALLIDO, codigo) }
+    }
+}
+
+/// Espacio libre donde va a caer `ruta`, aunque la carpeta todavía no exista.
+pub fn libre_en(ruta: str) -> u64 needs { trasvase.win.Sys } {
+    let raiz = if ruta.len() >= 3 { ruta[0..3].clone() } else { ruta.clone() }
+    let u: u64 = 0
+    let total: u64 = 0
+    let l: u64 = 0
+    let _ = trasvase.win.Sys.espacio(std.sys.utf8_to_utf16_nul(raiz), mut u, mut total, mut l)
+    u
+}
+
+/// Crea la carpeta y las que hagan falta por encima.
+pub fn asegurar_carpeta(ruta: str) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let w = trasvase.win.ancha(ruta)
+    if trasvase.win.Sys.atributos(w) != trasvase.win.ATR_INVALIDO { return }
+    if trasvase.win.padre(ruta) is .Some(p) { asegurar_carpeta(p)? }
+    if trasvase.win.Sys.crear_carpeta(w, .None) == 0 {
+        let e = trasvase.win.Sys.ultimo_error()
+        if e != 183 { fail trasvase.win.Fallo { codigo: e, ruta: ruta.clone() } }
+    }
+}
+
+fn crear_carpetas(a: str, o: trasvase.arbol.Arbol, t: view std.sync.Shared<std.sync.Mutex<Marcha>>) needs { trasvase.win.Sys } {
+    try { asegurar_carpeta(a)? } catch { trasvase.win.Fallo { codigo, .. } => apuntar(t, a, codigo) }
+    for c in o.carpetas {
+        let w = trasvase.win.ancha(trasvase.win.unir(a, c.rel))
+        if trasvase.win.Sys.crear_carpeta(w, .None) == 0 {
+            let e = trasvase.win.Sys.ultimo_error()
+            if e != 183 { apuntar(t, c.rel, e) }
+        }
+    }
+}
+
+/// Fechas y marcas (oculta, sistema) de las carpetas, de dentro hacia fuera y al final,
+/// porque escribir dentro de una carpeta le cambia la fecha.
+fn fechar_carpetas(a: str, o: trasvase.arbol.Arbol) needs { trasvase.win.Sys } {
+    let i = o.carpetas.len()
+    while i > 0 {
+        i -= 1
+        let c = o.carpetas[i]
+        let w = trasvase.win.ancha(trasvase.win.unir(a, c.rel))
+        let h = trasvase.win.Sys.abrir(w, 0x100, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR, trasvase.win.SEMANTICA_COPIA, 0)
+        if h != trasvase.win.SIN_HANDLE {
+            let _ = trasvase.win.Sys.poner_fechas(h, bytes_de(c.creada), .None, bytes_de(c.fecha))
+            let _ = trasvase.win.Sys.cerrar(h)
+        }
+        let marcas = c.atr & (trasvase.win.ATR_OCULTO | trasvase.win.ATR_SISTEMA | trasvase.win.ATR_SOLO_LECTURA)
+        if marcas != 0 { let _ = trasvase.win.Sys.poner_atributos(w, marcas) }
+    }
+}
+
+fn bytes_de(x: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = ((x >> (i * 8)) & 0xFF).to_u8() }
+    b
+}

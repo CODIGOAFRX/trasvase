@@ -1,0 +1,92 @@
+/// Uniones de carpetas: la ruta de siempre que lleva a otro disco. No piden administrador.
+namespace trasvase.enlace
+
+priv const CTL_LEER: u32 = 0x9_00A8
+priv const CTL_PONER: u32 = 0x9_00A4
+priv const MAX_DATOS: u64 = 16_384
+
+fn abrir(ruta: str, acceso: u32) -> u64 needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let h = trasvase.win.Sys.abrir(
+        trasvase.win.ancha(ruta), acceso, trasvase.win.COMPARTIR_TODO, .None, trasvase.win.ABRIR
+        trasvase.win.SEMANTICA_COPIA | trasvase.win.SIN_SEGUIR_ENLACE, 0
+    )
+    if h == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    h
+}
+
+pub fn leer_crudo(ruta: str) -> Vec<u8> needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let h = abrir(ruta, 0)?
+    let b: Vec<u8> = Vec.filled(MAX_DATOS, 0)
+    let nada: Vec<u8> = Vec.filled(1, 0)
+    let n: u32 = 0
+    let ok = trasvase.win.Sys.control(h, CTL_LEER, nada, 0, mut b, MAX_DATOS.to_u32(), mut n, .None)
+    let e = if ok == 0 { trasvase.win.Sys.ultimo_error() } else { 0 }
+    let _ = trasvase.win.Sys.cerrar(h)
+    if ok == 0 { fail trasvase.win.Fallo { codigo: e, ruta: ruta.clone() } }
+    b.slice(0, n.to_u64())
+}
+
+pub fn crear_crudo(ruta: str, datos: Vec<u8>, carpeta: bool) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let w = trasvase.win.ancha(ruta)
+    if carpeta {
+        if trasvase.win.Sys.crear_carpeta(w, .None) == 0 { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+    } else {
+        let f = trasvase.win.Sys.abrir(w, trasvase.win.ESCRIBIR, 0, .None, 1, trasvase.win.ATR_NORMAL, 0)
+        if f == trasvase.win.SIN_HANDLE { fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() } }
+        let _ = trasvase.win.Sys.cerrar(f)
+    }
+    let h = abrir(ruta, trasvase.win.ESCRIBIR)?
+    let sal: Vec<u8> = Vec.filled(1, 0)
+    let n: u32 = 0
+    let ok = trasvase.win.Sys.control(h, CTL_PONER, datos, datos.len().to_u32(), mut sal, 0, mut n, .None)
+    let e = if ok == 0 { trasvase.win.Sys.ultimo_error() } else { 0 }
+    let _ = trasvase.win.Sys.cerrar(h)
+    if ok == 0 {
+        let _ = if carpeta { trasvase.win.Sys.quitar_carpeta(w) } else { trasvase.win.Sys.borrar(w) }
+        fail trasvase.win.Fallo { codigo: e, ruta: ruta.clone() }
+    }
+}
+
+/// Crea en `ruta` una unión que lleva a `destino`. `ruta` no puede existir.
+pub fn crear(ruta: str, destino: str) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    let real = std.sys.utf8_to_utf16_nul("\\??\\${destino}")
+    let visto = std.sys.utf8_to_utf16_nul(destino)
+    let n_real = (real.len() - 1) * 2
+    let n_visto = (visto.len() - 1) * 2
+    let d: Vec<u8> = Vec.filled(16 + n_real + 2 + n_visto + 2, 0)
+    trasvase.win.poner_u32(mut d, 0, 0xA000_0003)
+    let resto = d.len() - 8
+    trasvase.win.poner_u16(mut d, 4, resto.to_u16())
+    trasvase.win.poner_u16(mut d, 10, n_real.to_u16())
+    trasvase.win.poner_u16(mut d, 12, (n_real + 2).to_u16())
+    trasvase.win.poner_u16(mut d, 14, n_visto.to_u16())
+    for i in 0..real.len() { trasvase.win.poner_u16(mut d, 16 + i * 2, real[i]) }
+    for i in 0..visto.len() { trasvase.win.poner_u16(mut d, 16 + n_real + 2 + i * 2, visto[i]) }
+    crear_crudo(ruta, d, true)?
+}
+
+/// Adónde lleva una unión, o `None` si `ruta` no es un enlace.
+pub fn destino(ruta: str) -> Option<str> needs { trasvase.win.Sys } {
+    let atr = trasvase.win.Sys.atributos(trasvase.win.ancha(ruta))
+    if atr == trasvase.win.ATR_INVALIDO || atr & trasvase.win.ATR_ENLACE == 0 { return .None }
+    let d = try { leer_crudo(ruta)? } catch { trasvase.win.Fallo { .. } => return .None }
+    if d.len() < 20 || trasvase.win.u32_en(d, 0) != 0xA000_0003 { return .None }
+    let desde = trasvase.win.u16_en(d, 8).to_u64()
+    let n = trasvase.win.u16_en(d, 10).to_u64()
+    let u: Vec<u16> = []
+    let i: u64 = 0
+    while i < n {
+        u.push(trasvase.win.u16_en(d, 16 + desde + i))
+        i += 2
+    }
+    let s = trasvase.win.texto(u)
+    .Some(if s.starts_with("\\??\\") { s[4..s.len()].clone() } else { s })
+}
+
+/// Quita la unión sin tocar lo que hay al otro lado.
+pub fn quitar(ruta: str) needs { trasvase.win.Sys } fails { trasvase.win.Fallo } {
+    if destino(ruta) is .None { fail trasvase.win.Fallo { codigo: 4390, ruta: ruta.clone() } }
+    if trasvase.win.Sys.quitar_carpeta(trasvase.win.ancha(ruta)) == 0 {
+        fail trasvase.win.Fallo { codigo: trasvase.win.Sys.ultimo_error(), ruta: ruta.clone() }
+    }
+}

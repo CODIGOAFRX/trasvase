@@ -1,0 +1,94 @@
+/// Orden de consola para probar el motor sin ventana.
+namespace trasvase.cli
+
+fn discos() needs { trasvase.win.Sys, std.sys.Stdio } {
+    for v in trasvase.discos.listar() {
+        std.sys.Stdio.eprintln("${v.letra}: ${v.nombre} [${v.sistema}] ${v.libre / 1_000_000_000}/${v.total / 1_000_000_000} GB, disco ${v.disco ?? 99}, ${v.modelo}, giratorio ${v.giratorio}, temp ${v.salud.temperatura ?? -1}, desgaste ${v.salud.desgaste ?? 999}, horas ${v.salud.horas ?? 0}, escrito ${(v.salud.escrito ?? 0) / 1_000_000_000} GB")
+    }
+}
+
+fn copiar(a: Vec<str>, solo_mirar: bool, a_fondo: bool, reemplazar: bool = false) -> u8 needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
+    let m = trasvase.copia.Mando.nuevo()
+    let hilos: u64 = if a.len() > 3 { std.num.parse_u64(a[3]) catch { std.Malformed { .. } | std.Overflow { .. } => 16 } } else { 16 }
+    let r = std.time.Timer.start()
+    let bien = trasvase.copia.ejecutar(trasvase.copia.Tarea { de: a[1].clone(), a: a[2].clone(), solo_mirar, a_fondo, reemplazar }, m, t, hilos)
+    let ms = r.elapsed_ms()
+    std.sync.Shared.with_mutex(t) { mut x =>
+        std.sys.Stdio.eprintln("${hilos} hilos, bien=${bien} ${ms} ms; ${x.vistos} archivos, ${x.bytes} bytes; idénticos ${x.cuenta[3]}, faltan ${x.cuenta[4]}, distintos ${x.cuenta[5]}, fallos ${x.cuenta[6]}, pendientes ${x.cuenta[0]}, sobran ${x.sobran.len()}")
+        for p in x.problemas { std.sys.Stdio.eprintln("  ${p.estado} ${p.rel}: ${if p.codigo == 0 { "" } else { trasvase.win.explicar(p.codigo) }}") }
+        match x.fase { .SinSitio { faltan } => std.sys.Stdio.eprintln("faltan ${faltan} bytes"), .SinOrigen { codigo } => std.sys.Stdio.eprintln(trasvase.win.explicar(codigo)), _ => () }
+    }
+    std.sync.Shared.release_mutex(move t)
+    if bien { 0 } else { 1 }
+}
+
+fn pesar(ruta: str) needs { trasvase.win.Sys, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let r = std.time.Timer.start()
+    try {
+        let v = trasvase.arbol.pesar(ruta, { (_v: Vec<trasvase.arbol.Peso>, _n: u64, _b: u64) -> bool => true })? ?? []
+        for p in v { std.sys.Stdio.eprintln("${p.bytes / 1_000_000} MB  ${p.archivos}  ${p.nombre}${if p.enlace { " (enlace)" } else { "" }}${if p.cerrada { " (con zonas cerradas)" } else { "" }}") }
+    } catch { trasvase.win.Fallo { codigo, ruta } => std.sys.Stdio.eprintln("${ruta}: ${trasvase.win.explicar(codigo)}") }
+    std.sys.Stdio.eprintln("${r.elapsed_ms()} ms")
+}
+
+fn decir(d: trasvase.mudanza.Desenlace) -> u8 needs { std.sys.Stdio } {
+    match d {
+        .Bien => {
+            std.sys.Stdio.eprintln("bien")
+            0
+        }
+        .ConProblemas => {
+            std.sys.Stdio.eprintln("con problemas")
+            1
+        }
+        .Cancelado => {
+            std.sys.Stdio.eprintln("cancelado")
+            1
+        }
+        .No { motivo } => {
+            std.sys.Stdio.eprintln("no: ${motivo}")
+            1
+        }
+    }
+}
+
+fn mudanza(orden: str, de: str, a: str) -> u8 needs { trasvase.win.Sys, trasvase.copia.Avance, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
+    defer std.sync.Shared.release_mutex(move t)
+    let m = trasvase.copia.Mando.nuevo()
+    let x = trasvase.mudanza.Mudanza { origen: de.clone(), destino: a.clone(), bytes: 0, archivos: 0, fecha: 0, devuelta: false }
+    let r = match orden {
+        "mudar" => {
+            if trasvase.mudanza.impedimento(de, a, std.sys.Env.var("USERPROFILE") ?? "") is .Some(p) { return decir(.No { motivo: p }) }
+            trasvase.mudanza.mudar(x, false, m, t, 8)
+        }
+        "liberar" => trasvase.mudanza.liberar(x, false, m, t, 8)
+        "devolver" => trasvase.mudanza.devolver(x, m, t, 8)
+        _ => trasvase.mudanza.enlazar_movida(de, a)
+    }
+    std.sync.Shared.with_mutex(t) { mut y => for p in y.problemas { std.sys.Stdio.eprintln("  ${p.estado} ${p.rel}: ${trasvase.win.explicar(p.codigo)}") } }
+    decir(r)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.copia.Avance } {
+        let a = std.os.args()
+        let orden = if a.len() > 0 { a[0].clone() } else { "discos" }
+        match orden {
+            "discos" => discos()
+            "pesar" if a.len() == 2 => pesar(a[1])
+            "copiar" if a.len() >= 3 => return copiar(a, false, true)
+            "sincomprobar" if a.len() >= 3 => return copiar(a, false, false)
+            "sustituir" if a.len() >= 3 => return copiar(a, false, true, true)
+            "comparar" if a.len() >= 3 => return copiar(a, true, true)
+            "mirar" if a.len() >= 3 => return copiar(a, true, false)
+            "mudar" | "liberar" | "devolver" | "enlazar" if a.len() == 3 => return mudanza(orden, a[1], a[2])
+            _ => {
+                std.sys.Stdio.eprintln("Uso: discos | pesar RUTA | copiar DE A | sincomprobar DE A | sustituir DE A | comparar DE A | mirar DE A | mudar DE A | liberar DE A | devolver DE A | enlazar ANTIGUA NUEVA")
+                return 2
+            }
+        }
+    }
+    0
+}

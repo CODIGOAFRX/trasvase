@@ -1,0 +1,345 @@
+/// Trasvase: arranque, órdenes y sincronización con los hilos de trabajo.
+namespace trasvase.ventana
+
+pub shareable extern service Escritorio {
+    fn parametro(accion: u32, n: u32, mut valor: u32, flags: u32) -> i32 = "SystemParametersInfoW";
+}
+
+/// Quien ha quitado las animaciones en Windows no las quiere tampoco aquí.
+fn animaciones() -> bool needs { Escritorio } {
+    let si: u32 = 1
+    let _ = Escritorio.parametro(0x1042, 0, mut si, 0)
+    si != 0
+}
+
+/// Las carpetas de una ruta, para el selector. Vacía quiere decir «los discos».
+fn abrir_selector(mut s: App, ruta: str) needs { trasvase.win.Sys } {
+    s.sel_ruta = ruta.clone()
+    s.sel_carpetas = []
+    s.sel_fallo = ""
+    if ruta.is_empty() { return }
+    try {
+        for e in trasvase.arbol.listar(ruta)? {
+            if e.es_carpeta() && e.atr & trasvase.win.ATR_SISTEMA == 0 { s.sel_carpetas.push(e.nombre.clone()) }
+        }
+    } catch { trasvase.win.Fallo { codigo, .. } => s.sel_fallo = trasvase.win.explicar(codigo) }
+    s.sel_carpetas.sort_by { (x: str, y: str) -> std.Ordering => x.lower().cmp(y.lower()) }
+}
+
+fn limpia(s: str) -> str {
+    let x = s.trim().replace("/", "\\").replace("\"", "")
+    while x.len() > 3 && x.ends_with("\\") { x = x[0..x.len() - 1].clone() }
+    x
+}
+
+/// El impedimento y el peso dependen de las dos rutas: se recalculan cuando cambia una.
+fn revisar_nueva(mut s: App, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>) needs { trasvase.win.Sys } {
+    if s.manual { return }
+    s.impedimento = .None
+    if s.mu_de.len() < 4 { return }
+    if trasvase.win.Sys.atributos(trasvase.win.ancha(limpia(s.mu_de))) == trasvase.win.ATR_INVALIDO {
+        s.impedimento = .Some("No existe ${s.mu_de}.")
+        return
+    }
+    if s.mu_a.len() >= 4 { s.impedimento = trasvase.mudanza.impedimento(limpia(s.mu_de), limpia(s.mu_a), s.usuario) }
+    if s.mu_a.len() >= 4 && s.impedimento is .None && trasvase.mudanza.destino_ocupado(limpia(s.mu_a)) {
+        let nuestra = false
+        for f in s.filas { if f.m.origen.lower() == limpia(s.mu_de).lower() && f.m.destino.lower() == limpia(s.mu_a).lower() { nuestra = true } }
+        if !nuestra { s.impedimento = .Some("En ${limpia(s.mu_a)} ya hay cosas y no quiero mezclarlas. Elige otra carpeta.") }
+    }
+    if s.impedimento is .None { contar_si_falta(s, limpia(s.mu_de), b) }
+}
+
+/// Adónde proponer la mudanza: el disco con más sitio que no sea el de origen.
+fn proponer(s: App, de: str) -> str {
+    let mejor: u64 = 0
+    let letra = ""
+    for v in s.volumenes {
+        if !v.red && !v.extraible && !de.upper().starts_with(v.letra) && !v.nube && v.sistema == "NTFS" && v.libre > mejor {
+            mejor = v.libre
+            letra = v.letra.clone()
+        }
+    }
+    if letra.is_empty() { "" } else { "${letra}:\\Trasvase\\${trasvase.win.nombre(de)}" }
+}
+
+pub fn atender(
+    mut s: App, move msg: Msg, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>
+    t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, mando: trasvase.copia.Mando, ahora: u64, mut c: ui.Cmds<Msg>,
+) needs { trasvase.win.Sys } {
+    match msg {
+        .Tic => sincronizar(mut s, b, t, mando, ahora)
+        .Ir { p } => {
+            if s.pagina != p {
+                s.confirmando = ""
+                s.selector = .None
+                s.aviso = ""
+            }
+            s.pagina = p
+        }
+        .Entrar { ruta } => {
+            s.pagina = .Espacio
+            ir_a(mut s, ruta, b)
+        }
+        .Subir => if trasvase.win.padre(s.ruta) is .Some(p) {
+            ir_a(mut s, p, b)
+        }
+        .MasFilas => s.tope_filas += 200
+        .Medir { letra } => trasvase.taller.pedir(b, .Medir { letra: letra.clone() })
+        .AbrirExplorador { ruta } => {
+            trasvase.taller.pedir(b, .Abrir { ruta: ruta.clone() })
+        }
+        .Elegir { c: campo } => {
+            if s.selector == .Some(campo) {
+                s.selector = .None
+            } else {
+                let r = limpia(match campo { .De => s.de, .A => s.a, .MuDe => s.mu_de, .MuA => s.mu_a })
+                // Se abre en la carpeta escrita o en la más cercana que exista.
+                while !r.is_empty() && trasvase.win.Sys.atributos(trasvase.win.ancha(r)) == trasvase.win.ATR_INVALIDO { r = trasvase.win.padre(r) ?? "" }
+                s.selector = .Some(campo)
+                abrir_selector(mut s, r)
+            }
+        }
+        .SelEntrar { ruta } => abrir_selector(mut s, ruta)
+        .SelCerrar => s.selector = .None
+        .SelAceptar => if s.selector is .Some(campo) && !s.sel_ruta.is_empty() {
+            let r = s.sel_ruta.clone()
+            // Al mudar se elige el sitio, no la carpeta final: se le añade el nombre.
+            let nombre = trasvase.win.nombre(limpia(s.mu_de))
+            let final_ = if campo == .MuA && !s.manual && s.mu_de.len() > 3 && trasvase.win.nombre(r).lower() != nombre.lower() { trasvase.win.unir(r, nombre) } else { r }
+            s.selector = .None
+            escribir(mut s, campo, final_, b)
+        }
+        .Escribir { c: campo, s: x } => escribir(mut s, campo, x, b)
+        .Girar => {
+            let x = s.de.clone()
+            s.de = s.a.clone()
+            s.a = x
+        }
+        .AFondo { si } => s.a_fondo = si
+        .Comparar => mandar(mut s, b, .Comparar { de: limpia(s.de), a: limpia(s.a), a_fondo: s.a_fondo })
+        .Copiar => mandar(mut s, b, .Copiar { de: limpia(s.de), a: limpia(s.a), reemplazar: false })
+        .Arreglar { reemplazar } => {
+            let de = s.foto.de.clone()
+            let a = s.foto.a.clone()
+            s.pagina = .Trasvases
+            mandar(mut s, b, .Copiar { de, a, reemplazar })
+        }
+        .PrepararCopia { ruta } => {
+            s.pagina = .Trasvases
+            s.a = proponer(s, ruta)
+            escribir(mut s, .De, ruta, b)
+        }
+        .PrepararMudanza { ruta } => {
+            s.pagina = .Mudanzas
+            s.nueva = true
+            s.manual = false
+            s.mu_de = ruta.clone()
+            s.mu_a = proponer(s, ruta)
+            revisar_nueva(mut s, b)
+        }
+        .NuevaMudanza { manual } => {
+            s.nueva = true
+            s.manual = manual
+            s.mu_de = ""
+            s.mu_a = ""
+            s.selector = .None
+            s.impedimento = .None
+        }
+        .CerrarNueva => s.nueva = false
+        .Mudar => {
+            let m = trasvase.mudanza.Mudanza { origen: limpia(s.mu_de), destino: limpia(s.mu_a), bytes: s.peso_de(limpia(s.mu_de)) ?? 0, archivos: 0, fecha: 0, devuelta: false }
+            s.nueva = false
+            mandar(mut s, b, .Mudar { m })
+        }
+        .Enlazar => {
+            s.nueva = false
+            trasvase.taller.pedir(b, .Enlazar { antigua: limpia(s.mu_de), nueva: limpia(s.mu_a) })
+        }
+        .Confirmar { origen } => s.confirmando = origen.clone()
+        .NoConfirmar => {
+            s.confirmando = ""
+            s.selector = .None
+        }
+        // Forzar sólo vale para la mudanza que se acaba de comprobar.
+        .Liberar { m, forzar } => mandar(mut s, b, .Liberar { m: m.clone(), forzar: forzar && s.forzable == m.origen })
+        .Devolver { m } => mandar(mut s, b, .Devolver { m: m.clone() })
+        .Seguir { m } => mandar(mut s, b, .Mudar { m: m.clone() })
+        .Olvidar { m } => trasvase.taller.pedir(b, .Olvidar { m: m.clone() })
+        .Pausar => mando.pausar(!mando.en_pausa())
+        .Cancelar => mando.cancelar()
+        .CerrarAviso => s.aviso = ""
+        .QuiereCerrar => {
+            if s.avisado {
+                mando.cancelar()
+                c.quit()
+            } else {
+                s.avisado = true
+                s.aviso = "Hay un trabajo en marcha. Si cierras otra vez se corta: el original no se toca y podrás seguir luego."
+                s.aviso_bien = false
+            }
+        }
+    }
+}
+
+fn ir_a(mut s: App, ruta: str, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>) {
+    s.ruta = ruta.clone()
+    s.pesando = ruta.clone()
+    s.vistos = 0
+    s.bytes = 0
+    s.tope_filas = 60
+    s.pesos = []
+    s.pesos_de = ruta.clone()
+    s.pesos_fallo = ""
+    s.de_memoria = false
+    for g in s.guardados {
+        if g.ruta == ruta {
+            s.pesos = g.pesos.clone()
+            s.de_memoria = true
+        }
+    }
+    trasvase.taller.pedir(b, .Pesar { ruta: ruta.clone() })
+}
+
+fn recordar(mut s: App, ruta: str, pesos: Vec<trasvase.arbol.Peso>) {
+    let v: Vec<Guardado> = [Guardado { ruta: ruta.clone(), pesos: pesos.clone() }]
+    for g in s.guardados { if g.ruta != ruta && v.len() < 40 { v.push(g.clone()) } }
+    s.guardados = move v
+}
+
+fn contar_si_falta(s: App, ruta: str, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>) {
+    if s.peso_de(ruta) is .None { trasvase.taller.pedir(b, .Pesar { ruta: ruta.clone() }) }
+}
+
+fn mandar(mut s: App, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>, move o: trasvase.taller.Orden) {
+    if s.ocupado() { return }
+    s.aviso = ""
+    s.confirmando = ""
+    s.selector = .None
+    s.foto = Foto {}
+    s.foto_de = match o { .Comparar { .. } => .Comparar, .Copiar { .. } => .Trasvases, _ => .Mudanzas }
+    s.moviendo = .Some(o.clone())
+    s.avisado = false
+    trasvase.taller.pedir(b, o)
+}
+
+fn escribir(mut s: App, c: Campo, x: str, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>) needs { trasvase.win.Sys } {
+    match c {
+        .De => {
+            s.de = x.clone()
+            let r = limpia(x)
+            if s.pagina == .Trasvases && r.len() > 3 && trasvase.win.Sys.atributos(trasvase.win.ancha(r)) != trasvase.win.ATR_INVALIDO { contar_si_falta(s, r, b) }
+        }
+        .A => s.a = x.clone()
+        .MuDe => {
+            s.mu_de = x.clone()
+            if !s.manual && trasvase.win.nombre(x).len() > 0 { s.mu_a = proponer(s, x) }
+            revisar_nueva(mut s, b)
+        }
+        .MuA => {
+            s.mu_a = x.clone()
+            revisar_nueva(mut s, b)
+        }
+    }
+}
+
+/// Trae a la ventana lo que hayan hecho los hilos desde la última vez.
+fn sincronizar(
+    mut s: App, b: view std.sync.Shared<std.sync.Mutex<trasvase.taller.Buzon>>
+    t: view std.sync.Shared<std.sync.Mutex<trasvase.copia.Marcha>>, mando: trasvase.copia.Mando, ahora: u64,
+) needs { trasvase.win.Sys } {
+    std.sync.Shared.with_mutex(b) { mut x =>
+        if x.rev != s.rev {
+            s.rev = x.rev
+            s.volumenes = x.volumenes.clone()
+            s.nube = false
+            for d in s.volumenes { if d.nube { s.nube = true } }
+            s.filas = x.filas.clone()
+            s.velocidades = x.velocidades.clone()
+            s.midiendo = x.midiendo.clone()
+            s.pesando = if x.pesando == s.ruta { x.pesando.clone() } else { "" }
+            s.vistos = x.vistos
+            s.bytes = x.bytes
+            // Lo guardado se enseña hasta que el recuento nuevo esté completo.
+            if x.pesos_de == s.ruta && (s.pesando.is_empty() || !s.de_memoria) {
+                s.pesos = x.pesos.clone()
+                s.pesos_de = x.pesos_de.clone()
+                s.pesos_fallo = x.pesos_fallo.clone()
+                if s.pesando.is_empty() { s.de_memoria = false }
+            }
+            s.forzable = x.forzable.clone()
+            s.forzable_n = x.forzable_n
+            if x.pesando.is_empty() && !x.pesos_de.is_empty() && x.pesos_fallo.is_empty() { recordar(mut s, x.pesos_de, x.pesos) }
+            for r in x.raices { if s.peso_de(r.ruta) is .None { recordar(mut s, r.ruta, r.pesos) } }
+            if x.para_mover.is_empty() {
+                let antes = s.ocupado()
+                s.moviendo = x.moviendo.clone()
+                if antes && !s.ocupado() { s.guardados = [] }
+                if antes && !s.ocupado() || !x.aviso.is_empty() {
+                    s.aviso = x.aviso.clone()
+                    s.aviso_bien = x.aviso_bien
+                    x.aviso = ""
+                }
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(t) { mut m =>
+        if s.ocupado() || !(m.fase is .Nada) && !(s.foto.fase == m.fase) { s.foto.tomar(m, mando.a_medias(), mando.en_pausa(), ahora) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, trasvase.win.Sys, trasvase.copia.Avance, Escritorio, ui.WindowHost } { abrir() }
+}
+
+fn abrir() -> u8 needs { std.tasks.Tasks, trasvase.win.Sys, trasvase.copia.Avance, Escritorio, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let b = std.sync.Shared.new_mutex(trasvase.taller.Buzon {})
+    let t = std.sync.Shared.new_mutex(trasvase.copia.Marcha {})
+    defer {
+        std.sync.Shared.release_mutex(move b)
+        std.sync.Shared.release_mutex(move t)
+    }
+    let mando = trasvase.copia.Mando.nuevo()
+    let usuario = std.sys.Env.var("USERPROFILE") ?? "C:\\Users"
+    let diario = "${std.sys.Env.var("TRASVASE_DATOS") ?? "${std.sys.Env.var("LOCALAPPDATA") ?? usuario}\\Trasvase"}\\mudanzas.json"
+    let temporal = std.sys.Env.var("TEMP") ?? ""
+    let s = App { usuario }
+    let motion_pref: ui.MotionPref = if animaciones() { .Full } else { .Reduced }
+    let salida: u8 = 0
+    scope {
+        let mira = fork { trasvase.taller.mirar(b, diario, temporal) }
+        let mueve = fork { trasvase.taller.mover(b, t, mando, diario) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        r.font(LETRA, "Consolas")
+        r.font(LETRA_FUERTE, "Consolas", 3)
+        let espec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 820.0 }, min: .Some(ui.Size { w: 1120.0, h: 640.0 }) }
+            theme: .Dark, motion: motion_pref, capacity: 2048
+        }
+        let abierta = false
+        loop {
+            let sigue = r.next(mut s
+                { (s, mut sh) -> () =>
+                    sh.window_with(ui.app.MAIN, "Trasvase", espec)
+                    if s.ocupado() { sh.on_close(.QuiereCerrar) }
+                    // Con algo en marcha se mira diez veces por segundo; parado, dos.
+                    sh.every("tic", std.time.millis(if s.ocupado() || !s.pesando.is_empty() || !s.midiendo.is_empty() || s.volumenes.is_empty() { 100 } else { 500 }), .Tic)
+                }
+                { (_w, s, mut v) -> () => dibujar(s, mut v) }
+                { (mut s, move msg, mut c) -> () => atender(mut s, move msg, b, t, mando, std.sys.Clock.now(), mut c) }
+            )
+            if !abierta && r.is_open(ui.app.MAIN) { abierta = true }
+            if !sigue { break }
+            if !abierta && r.open_error_count() > 0 {
+                salida = 2
+                break
+            }
+        }
+        r.close()
+        mando.cancelar()
+        std.sync.Shared.with_mutex(b) { mut x => x.cerrar = true }
+        std.tasks.Task.join_ok(move mira)
+        std.tasks.Task.join_ok(move mueve)
+    }
+    salida
+}

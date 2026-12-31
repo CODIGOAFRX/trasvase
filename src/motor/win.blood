@@ -1,0 +1,161 @@
+/// Lo mínimo de Windows que necesita Trasvase. Aquí no hay decisiones, sólo llamadas:
+/// el resto del motor trabaja con rutas `str` y con errores `Fallo`.
+namespace trasvase.win
+
+/// Puntero que cruza a Windows. `None` es `NULL`.
+@derive(Copy)
+@repr(transparent)
+pub struct Puntero { priv dir: u64 }
+
+pub fn puntero(dir: u64) -> Option<Puntero> {
+    if dir == 0 { .None } else { .Some(Puntero { dir }) }
+}
+
+pub fn direccion(p: Option<Puntero>) -> u64 {
+    match p { .Some(x) => x.dir, .None => 0 }
+}
+
+pub const SIN_HANDLE: u64 = std.u64.MAX
+
+pub const LEER: u32 = 0x8000_0000
+pub const ESCRIBIR: u32 = 0x4000_0000
+pub const COMPARTIR_TODO: u32 = 7
+pub const ABRIR: u32 = 3
+pub const CREAR: u32 = 2
+pub const SEMANTICA_COPIA: u32 = 0x0200_0000
+pub const SIN_SEGUIR_ENLACE: u32 = 0x0020_0000
+pub const SECUENCIAL: u32 = 0x0800_0000
+pub const SIN_CACHE: u32 = 0x2000_0000
+
+pub const ATR_SOLO_LECTURA: u32 = 0x1
+pub const ATR_OCULTO: u32 = 0x2
+pub const ATR_SISTEMA: u32 = 0x4
+pub const ATR_CARPETA: u32 = 0x10
+pub const ATR_NORMAL: u32 = 0x80
+pub const ATR_ENLACE: u32 = 0x400
+/// El archivo está en la nube y abrirlo lo descargaría (OneDrive, Drive).
+pub const ATR_EN_LA_NUBE: u32 = 0x0040_0000
+pub const ATR_INVALIDO: u32 = 0xFFFF_FFFF
+
+pub const TAM_FIND: u64 = 592
+
+pub shareable extern service Sys {
+    fn ultimo_error() -> u32 = "GetLastError";
+    fn cerrar(h: u64) -> i32 = "CloseHandle";
+    fn unidades() -> u32 = "GetLogicalDrives";
+    fn tipo_unidad(@ptr raiz: [u16]) -> u32 = "GetDriveTypeW";
+    fn info_volumen(
+        @ptr raiz: [u16], @ptr mut nombre: [u16], n_nombre: u32, mut serie: u32, mut max_nombre: u32,
+        mut flags: u32, @ptr mut sistema: [u16], n_sistema: u32,
+    ) -> i32 = "GetVolumeInformationW";
+    fn espacio(@ptr ruta: [u16], mut libre_usuario: u64, mut total: u64, mut libre: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn abrir(
+        @ptr ruta: [u16], acceso: u32, compartir: u32, seguridad: Option<Puntero>, modo: u32, flags: u32, plantilla: u64,
+    ) -> u64 = "CreateFileW";
+    fn control(
+        h: u64, codigo: u32, @ptr entrada: [u8], n_entrada: u32, @ptr mut salida: [u8], n_salida: u32,
+        mut escritos: u32, solapado: Option<Puntero>,
+    ) -> i32 = "DeviceIoControl";
+    fn buscar(
+        @ptr patron: [u16], nivel: u32, @ptr mut datos: [u8], op: u32, filtro: Option<Puntero>, flags: u32,
+    ) -> u64 = "FindFirstFileExW";
+    fn siguiente(h: u64, @ptr mut datos: [u8]) -> i32 = "FindNextFileW";
+    fn cerrar_busqueda(h: u64) -> i32 = "FindClose";
+    fn crear_carpeta(@ptr ruta: [u16], seguridad: Option<Puntero>) -> i32 = "CreateDirectoryW";
+    fn quitar_carpeta(@ptr ruta: [u16]) -> i32 = "RemoveDirectoryW";
+    fn borrar(@ptr ruta: [u16]) -> i32 = "DeleteFileW";
+    fn mover(@ptr de: [u16], @ptr a: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn poner_atributos(@ptr ruta: [u16], atr: u32) -> i32 = "SetFileAttributesW";
+    fn atributos(@ptr ruta: [u16]) -> u32 = "GetFileAttributesW";
+    fn copiar(
+        @ptr de: [u16], @ptr a: [u16], avance: std.ffi.CFn<fn(i64, i64, i64, i64, u32, u32, u64, u64, u64) -> u32>, dato: u64,
+        cancelar: Option<Puntero>, flags: u32,
+    ) -> i32 = "CopyFileExW";
+    fn reservar(dir: Option<Puntero>, n: u64, tipo: u32, proteccion: u32) -> Option<Puntero> = "VirtualAlloc";
+    fn soltar(dir: Option<Puntero>, n: u64, tipo: u32) -> i32 = "VirtualFree";
+    fn leer(h: Option<Puntero>, buf: Option<Puntero>, n: u32, mut leidos: u32, solapado: Option<Puntero>) -> i32 = "ReadFile";
+    fn escribir(h: Option<Puntero>, buf: Option<Puntero>, n: u32, mut escritos: u32, solapado: Option<Puntero>) -> i32 = "WriteFile";
+    fn situar(h: u64, pos: i64, mut nueva: i64, desde: u32) -> i32 = "SetFilePointerEx";
+    fn vaciar(h: u64) -> i32 = "FlushFileBuffers";
+    fn tam(h: u64, mut n: i64) -> i32 = "GetFileSizeEx";
+    fn dormir(ms: u32) = "Sleep";
+    fn sacar(@ptr mut dst: [u8], de: Option<Puntero>, n: std.ffi.CSize) -> Option<Puntero> = "memcpy";
+    fn meter(dst: Option<Puntero>, @ptr de: [u8], n: std.ffi.CSize) -> Option<Puntero> = "memcpy";
+    fn poner_fechas(h: u64, @ptr creado: [u8], leido: Option<Puntero>, @ptr escrito: [u8]) -> i32 = "SetFileTime";
+    fn abrir_con_windows(
+        ventana: Option<Puntero>, @ptr verbo: [u16], @ptr ruta: [u16], param: Option<Puntero>, carpeta: Option<Puntero>, modo: i32,
+    ) -> u64 = "ShellExecuteW";
+    fn iguales(a: Option<Puntero>, b: Option<Puntero>, n: u64) -> u64 = "RtlCompareMemory";
+}
+
+/// Un error de Windows con la ruta a la que afecta.
+@derive(Eq)
+pub struct Fallo { codigo: u32, ruta: str }
+
+/// Qué ha pasado, dicho para una persona y no para un manual.
+pub fn explicar(codigo: u32) -> str {
+    match codigo {
+        2 | 3 => "Ya no existe"
+        5 => "Windows no da permiso"
+        19 => "El disco está protegido contra escritura"
+        21 => "El disco no está listo"
+        23 | 1117 => "El disco no ha podido leerlo: puede estar dañado"
+        32 | 33 => "Otro programa lo tiene abierto"
+        39 | 112 => "No queda sitio en el disco de destino"
+        80 | 183 => "Ya existe"
+        145 => "La carpeta no está vacía"
+        206 => "La ruta es demasiado larga"
+        1224 => "Otro programa lo está usando"
+        1235 | 995 => "Cancelado"
+        _ => "Windows ha dado el error ${codigo}"
+    }
+}
+
+/// Ruta en UTF-16 acabada en cero, con el prefijo `\\?\` para que las rutas largas funcionen.
+pub fn ancha(tal_cual: str) -> Vec<u16> {
+    let ruta = if tal_cual.contains("/") { tal_cual.replace("/", "\\") } else { tal_cual.clone() }
+    if ruta.starts_with("\\\\") {
+        if ruta.starts_with("\\\\?\\") || ruta.starts_with("\\\\.\\") { return std.sys.utf8_to_utf16_nul(ruta) }
+        return std.sys.utf8_to_utf16_nul("\\\\?\\UNC\\${ruta[2..ruta.len()]}")
+    }
+    std.sys.utf8_to_utf16_nul("\\\\?\\${ruta}")
+}
+
+pub fn texto(u: [u16]) -> str {
+    let n: u64 = 0
+    while n < u.len() && u[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(u[0..n])
+}
+
+pub fn u16_en(b: [u8], i: u64) -> u16 { b[i].to_u16() | (b[i + 1].to_u16() << 8) }
+pub fn u32_en(b: [u8], i: u64) -> u32 { u16_en(b, i).to_u32() | (u16_en(b, i + 2).to_u32() << 16) }
+pub fn u64_en(b: [u8], i: u64) -> u64 { u32_en(b, i).to_u64() | (u32_en(b, i + 4).to_u64() << 32) }
+
+pub fn poner_u32(mut b: [u8], i: u64, x: u32) {
+    for k in 0..4u64 { b[i + k] = ((x >> (k * 8).to_u32()) & 0xFF).to_u8() }
+}
+pub fn poner_u16(mut b: [u8], i: u64, x: u16) {
+    b[i] = (x & 0xFF).to_u8()
+    b[i + 1] = (x >> 8).to_u8()
+}
+
+/// Une carpeta y nombre sin duplicar la barra (`C:\` + `a` es `C:\a`).
+pub fn unir(carpeta: str, nombre: str) -> str {
+    if carpeta.ends_with("\\") { "${carpeta}${nombre}" } else { "${carpeta}\\${nombre}" }
+}
+
+/// La carpeta que contiene a `ruta`, o `None` en la raíz de un disco.
+pub fn padre(ruta: str) -> Option<str> {
+    let i = ruta.len()
+    while i > 0 && ruta.byte(i - 1) != '\\' { i -= 1 }
+    if i == 0 { return .None }
+    if i == ruta.len() { return .None }
+    if i <= 3 { return .Some(ruta[0..i].clone()) }
+    .Some(ruta[0..i - 1].clone())
+}
+
+pub fn nombre(ruta: str) -> str {
+    let i = ruta.len()
+    while i > 0 && ruta.byte(i - 1) != '\\' { i -= 1 }
+    if i == ruta.len() { ruta.clone() } else { ruta[i..ruta.len()].clone() }
+}

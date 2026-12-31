@@ -1,0 +1,369 @@
+/// La misma ventana de Trasvase, con discos y archivos inventados, para enseñarla en el navegador.
+/// Aquí no se lee ni se copia nada: sólo se imita lo que contestaría el motor.
+namespace trasvase.demo
+
+pub struct Demo {
+    app: trasvase.ventana.App
+    marcha: trasvase.copia.Marcha
+    /// Por dónde va el trabajo imitado, en archivos.
+    paso: u64
+    tictac: bool
+    midiendo: u64
+    /// El navegador no presta reloj: se cuenta el tiempo que habría tardado de verdad, a unos 480 MB/s.
+    reloj: u64
+}
+
+fn volumen(letra: str, nombre: str, modelo: str, bus: trasvase.discos.Bus, total: u64, libre: u64, s: trasvase.discos.Salud, giratorio: bool) -> trasvase.discos.Volumen {
+    trasvase.discos.Volumen { letra: letra.clone(), nombre: nombre.clone(), sistema: "NTFS", total: gb(total), libre: gb(libre) / 10, extraible: false, red: false, nube: false, disco: .None, modelo: modelo.clone(), bus, giratorio, salud: s }
+}
+
+fn gb(n: u64) -> u64 { n * 1_073_741_824 }
+fn mb(n: u64) -> u64 { n * 1_048_576 }
+
+const SIN_SALUD: trasvase.discos.Salud = trasvase.discos.Salud { temperatura: .None, desgaste: .None, horas: .None, escrito: .None, aviso: false }
+
+fn peso(nombre: str, megas: u64, archivos: u64) -> trasvase.arbol.Peso {
+    trasvase.arbol.Peso { nombre: nombre.clone(), bytes: mb(megas), archivos, carpeta: archivos > 0, enlace: false, cerrada: false }
+}
+
+/// El árbol inventado. Lo que no está aquí es una carpeta con cuatro cosas dentro.
+fn dentro(ruta: str) -> Vec<trasvase.arbol.Peso> {
+    match ruta {
+        "C:\\" => [peso("Usuarios", 128_400, 214_880), peso("Windows", 34_100, 182_340), peso("Archivos de programa", 28_700, 61_205), peso("Juegos", 19_046, 8_412), peso("pagefile.sys", 9_830, 0), peso("ProgramData", 4_915, 12_077), peso("Drivers", 640, 318)]
+        "C:\\Usuarios" => [peso("Lucía", 126_900, 211_730), peso("Pública", 1_500, 3_150)]
+        "C:\\Usuarios\\Lucía" => [peso("Vídeos", 49_356, 214), peso("Fotos del verano", 32_460, 12_400), peso("AppData", 23_140, 171_902), peso("Documentos", 14_800, 21_366), peso("Descargas", 7_144, 5_848)]
+        "C:\\Juegos" => [peso("Isla Norte", 11_980, 5_204), peso("Rally del Sur", 7_066, 3_208)]
+        "D:\\" => [peso("Proyectos", 198_600, 402_118), peso("Música", 91_300, 14_006), peso("Copias antiguas", 58_100, 32_771), peso("Tipografías", 2_140, 6_630)]
+        "X:\\" => [peso("Cine", 188_400, 412), peso("Trasvase", 62_700, 24_190), peso("Trabajos 2024", 46_900, 38_055)]
+        _ => [peso("2026", 6_240, 2_210), peso("2025", 4_180, 1_604), peso("Varios", 910, 388), peso("notas.txt", 1, 0)]
+    }
+}
+
+fn arbol(de: str) -> trasvase.ventana.Guardado { trasvase.ventana.Guardado { ruta: de.clone(), pesos: dentro(de) } }
+
+fn mudanza(origen: str, destino: str, megas: u64, archivos: u64, s: trasvase.mudanza.Situacion) -> trasvase.taller.Fila {
+    trasvase.taller.Fila { m: trasvase.mudanza.Mudanza { origen: origen.clone(), destino: destino.clone(), bytes: mb(megas), archivos, fecha: 1_798_700_000, devuelta: false }, situacion: s }
+}
+
+pub fn Demo.nueva() -> Demo {
+    let a = trasvase.ventana.App { usuario: "C:\\Usuarios\\Lucía" }
+    a.volumenes = [
+        volumen("C", "", "SSD de ejemplo", .Nvme, 238, 92, trasvase.discos.Salud { temperatura: .Some(41), desgaste: .Some(7), horas: .Some(5210), escrito: .Some(gb(21_400)), aviso: false }, false)
+        volumen("D", "Datos", "SSD de ejemplo", .Sata, 465, 1050, SIN_SALUD, false)
+        volumen("X", "Disco duro", "Disco de ejemplo", .Sata, 931, 6320, SIN_SALUD, true)
+    ]
+    a.guardados = [arbol("C:\\"), arbol("D:\\"), arbol("X:\\")]
+    a.filas = [
+        mudanza("C:\\Usuarios\\Lucía\\Música", "X:\\Trasvase\\Música", 41_300, 9_120, .Enlazada)
+        mudanza("C:\\Juegos\\Costa Brava", "X:\\Trasvase\\Costa Brava", 21_400, 15_070, .Liberada)
+    ]
+    a.de = "C:\\Usuarios\\Lucía\\Fotos del verano"
+    a.a = "X:\\Fotos del verano"
+    Demo { app: a, marcha: trasvase.copia.Marcha {}, paso: 0, tictac: false, midiendo: 0, reloj: 1 }
+}
+
+pub fn draw(d: Demo, mut v: ui.View<trasvase.ventana.Msg>) { trasvase.ventana.dibujar(d.app, mut v) }
+
+fn avisar(mut d: Demo, bien: bool, s: str) {
+    d.app.aviso = s.clone()
+    d.app.aviso_bien = bien
+}
+
+const NOMBRES: [str; 6] = ["Playa\\IMG_0412.jpg", "Cumpleaños\\IMG_1187.jpg", "Granada\\IMG_2063.mov", "Montaña\\IMG_2790.jpg", "Amigos\\IMG_3315.jpg", "Playa\\IMG_0533.jpg"]
+
+/// Empieza un trabajo imitado. `faltan` y `distintos` son los que saldrán mal.
+fn empezar(mut d: Demo, o: trasvase.taller.Orden, de: str, a: str, archivos: u64, bytes: u64, solo_mirar: bool, a_fondo: bool, p: trasvase.ventana.Pagina) {
+    d.app.moviendo = .Some(o.clone())
+    d.app.aviso = ""
+    d.app.confirmando = ""
+    d.app.selector = .None
+    d.app.nueva = false
+    d.app.foto = trasvase.ventana.Foto {}
+    d.app.foto_de = p
+    d.paso = 0
+    d.marcha = trasvase.copia.Marcha { de: de.clone(), a: a.clone(), solo_mirar, a_fondo, fase: .Trabajando, vistos: archivos, bytes, por_comprobar: if a_fondo { bytes } else { 0 } }
+    d.marcha.estados = Vec.filled(archivos, trasvase.copia.PENDIENTE)
+    d.marcha.cuenta[0] = archivos
+}
+
+fn poner(mut m: trasvase.copia.Marcha, i: u64, e: u8) {
+    if i >= m.estados.len() { return }
+    m.cuenta[m.estados[i].to_u64()] -= 1
+    m.cuenta[e.to_u64()] += 1
+    m.estados[i] = e
+}
+
+/// ¿Está mal este archivo en la comparación inventada?
+fn averia(d: Demo, i: u64) -> u8 {
+    let n = d.marcha.estados.len()
+    if !d.marcha.solo_mirar || d.app.foto_de != .Comparar { return trasvase.copia.IDENTICO }
+    if i == n / 7 || i == n / 3 || i == n / 3 + 1 || i == n * 4 / 5 { return trasvase.copia.FALTA }
+    if i == n / 2 || i == n * 9 / 10 { return trasvase.copia.DISTINTO }
+    trasvase.copia.IDENTICO
+}
+
+fn avanzar(mut d: Demo) {
+    let n = d.marcha.estados.len()
+    if d.marcha.fase is .Trabajando && n > 0 && !d.app.foto.pausa {
+        let tanda = n / 70 + 1
+        let copia = !d.marcha.solo_mirar
+        for _k in 0..tanda {
+            let i = d.paso
+            if copia && i < n {
+                poner(mut d.marcha, i, trasvase.copia.COPIADO)
+                for j in 1..=6u64 { if i + j < n && d.marcha.estados[i + j] == trasvase.copia.PENDIENTE { poner(mut d.marcha, i + j, trasvase.copia.COPIANDO) } }
+            } else {
+                let r = if copia { i - n } else { i }
+                if r < n {
+                    let e = averia(d, r)
+                    poner(mut d.marcha, r, e)
+                    if e != trasvase.copia.IDENTICO {
+                        let q = d.marcha.problemas.len()
+                        d.marcha.problemas.push(trasvase.copia.Problema { rel: NOMBRES[q % 6], estado: e, codigo: if q == 3 { trasvase.copia.COD_MAS_NUEVO } else { 0 }, tam: 2_400_000 + q * 731_000 })
+                    }
+                    for j in 1..=6u64 { if r + j < n && d.marcha.estados[r + j] != trasvase.copia.COMPROBANDO { poner(mut d.marcha, r + j, trasvase.copia.COMPROBANDO) } }
+                }
+            }
+            d.paso += 1
+        }
+        let c = if copia { if d.paso < n { d.paso } else { n } } else { 0 }
+        let r = if copia { if d.paso > n { d.paso - n } else { 0 } } else { d.paso }
+        d.marcha.copiados = (d.marcha.bytes.to_f64() * c.to_f64() / n.to_f64()).to_u64()
+        d.marcha.comprobados = (d.marcha.bytes.to_f64() * (if r < n { r } else { n }).to_f64() / n.to_f64()).to_u64()
+        d.marcha.releyendo = r > 0
+        d.reloj += (d.marcha.bytes.to_f64() / 70.0 / 480_000_000.0 * 1_000_000_000.0).to_u64() + 1
+        d.marcha.actual = NOMBRES[(d.paso / 40) % 6]
+        if d.paso >= (if copia { n * 2 } else { n }) {
+            d.marcha.fase = .Terminado
+            acabar(mut d)
+        }
+    }
+    let pausa = d.app.foto.pausa
+    d.app.foto.tomar(d.marcha, 0, pausa, d.reloj)
+    if d.midiendo > 0 {
+        d.midiendo -= 1
+        if d.midiendo == 0 {
+            let l = d.app.midiendo.clone()
+            let m: (u64, u64, u64) = match l { "C" => (3_120, 2_480, 41_200), "D" => (548, 497, 18_900), _ => (184, 171, 96) }
+            let v: Vec<trasvase.taller.Velocidad> = []
+            for y in d.app.velocidades { if y.letra != l { v.push(y.clone()) } }
+            v.push(trasvase.taller.Velocidad { letra: l, medida: .Some(trasvase.velocidad.Medida { lee: m.0 * 1_000_000, escribe: m.1 * 1_000_000, salteado: m.2 }), fallo: "" })
+            d.app.velocidades = move v
+            d.app.midiendo = ""
+        }
+    }
+}
+
+fn libre(mut a: trasvase.ventana.App, ruta: str, mas: bool, bytes: u64) {
+    for i in 0..a.volumenes.len() {
+        if ruta.starts_with(a.volumenes[i].letra) {
+            let l = a.volumenes[i].libre
+            a.volumenes[i].libre = if mas { l + bytes } else if l > bytes { l - bytes } else { 0 }
+        }
+    }
+}
+
+fn poner_fila(mut a: trasvase.ventana.App, m: trasvase.mudanza.Mudanza, s: trasvase.mudanza.Situacion) {
+    let v: Vec<trasvase.taller.Fila> = [trasvase.taller.Fila { m: m.clone(), situacion: s }]
+    for f in a.filas { if f.m.origen != m.origen { v.push(f.clone()) } }
+    a.filas = move v
+}
+
+fn acabar(mut d: Demo) {
+    let o = d.app.moviendo.clone()
+    d.app.moviendo = .None
+    match o {
+        .Some(.Comparar { .. }) => avisar(mut d, false, "Faltan 4 archivos en X: y hay 2 distintos. Abajo están, uno por uno.")
+        .Some(.Copiar { .. }) => avisar(mut d, true, "Copia terminada y releída: todos los archivos son idénticos.")
+        .Some(.Mudar { m }) => {
+            libre(mut d.app, m.destino, false, m.bytes)
+            poner_fila(mut d.app, m, .Enlazada)
+            avisar(mut d, true, "${trasvase.win.nombre(m.origen)} ya funciona desde ${m.destino[0..2]}. El original sigue guardado hasta que liberes su espacio.")
+        }
+        .Some(.Liberar { m, .. }) => {
+            libre(mut d.app, m.origen, true, m.bytes)
+            poner_fila(mut d.app, m, .Liberada)
+            avisar(mut d, true, "Listo: ${trasvase.texto.peso(m.bytes)} libres más en ${m.origen[0..2]}.")
+        }
+        .Some(.Devolver { m }) => {
+            poner_fila(mut d.app, m, .Devuelta)
+            avisar(mut d, true, "${trasvase.win.nombre(m.origen)} vuelve a estar en ${m.origen[0..2]}. La copia de ${m.destino[0..2]} sigue ahí por si la quieres.")
+        }
+        _ => ()
+    }
+}
+
+fn total(ruta: str) -> (u64, u64) {
+    let b: u64 = 0
+    let n: u64 = 0
+    for p in dentro(ruta) {
+        b += p.bytes
+        n += if p.archivos == 0 { 1 } else { p.archivos }
+    }
+    (b, n)
+}
+
+fn proponer(ruta: str) -> str { "${if ruta.starts_with("X") { "D" } else { "X" }}:\\Trasvase\\${trasvase.win.nombre(ruta)}" }
+
+fn recordar(mut a: trasvase.ventana.App, ruta: str) {
+    if ruta.len() > 2 && a.peso_de(ruta) is .None { a.guardados.push(arbol(ruta)) }
+}
+
+fn escribir(mut a: trasvase.ventana.App, c: trasvase.ventana.Campo, x: str) {
+    match c {
+        .De => a.de = x.clone()
+        .A => a.a = x.clone()
+        .MuDe => {
+            a.mu_de = x.clone()
+            if !a.manual && x.len() > 3 { a.mu_a = proponer(x) }
+        }
+        .MuA => a.mu_a = x.clone()
+    }
+    recordar(mut a, x)
+    a.impedimento = if a.manual || a.mu_de.len() < 4 { .None }
+        else if trasvase.mudanza.intocable(a.mu_de, a.usuario) || a.mu_de.starts_with("C:\\Windows") { .Some("Esta carpeta no se puede mudar entera. Entra y muda las que más ocupen.") }
+        else if a.mu_a.len() > 3 && a.mu_a.byte(0) == a.mu_de.byte(0) { .Some("El destino está en el mismo disco: no ganarías espacio.") }
+        else { .None }
+}
+
+fn abrir_selector(mut a: trasvase.ventana.App, ruta: str) {
+    a.sel_ruta = ruta.clone()
+    a.sel_carpetas = []
+    if ruta.is_empty() { return }
+    for p in dentro(ruta) { if p.carpeta { a.sel_carpetas.push(p.nombre.clone()) } }
+}
+
+pub fn on(mut d: Demo, move msg: trasvase.ventana.Msg, move cmds: ui.Cmds<trasvase.ventana.Msg>) -> ui.Cmds<trasvase.ventana.Msg> {
+    match msg {
+        .Tic => {
+            d.tictac = false
+            avanzar(mut d)
+        }
+        .Ir { p } => {
+            d.app.pagina = p
+            d.app.aviso = ""
+            d.app.confirmando = ""
+            d.app.selector = .None
+        }
+        .Entrar { ruta } => {
+            d.app.pagina = .Espacio
+            d.app.ruta = ruta.clone()
+            d.app.pesos_de = ruta.clone()
+            d.app.pesos = dentro(ruta)
+        }
+        .Subir => if trasvase.win.padre(d.app.ruta) is .Some(p) {
+            d.app.ruta = p.clone()
+            d.app.pesos_de = p.clone()
+            d.app.pesos = dentro(p)
+        }
+        .MasFilas => d.app.tope_filas += 200
+        .Medir { letra } => if d.midiendo == 0 {
+            d.app.midiendo = letra.clone()
+            d.midiendo = 18
+        }
+        .AbrirExplorador { .. } => avisar(mut d, false, "Esto es una demo: en la aplicación se abre la carpeta en Windows.")
+        .Elegir { c } => {
+            if d.app.selector == .Some(c) { d.app.selector = .None } else {
+                d.app.selector = .Some(c)
+                abrir_selector(mut d.app, "")
+            }
+        }
+        .SelEntrar { ruta } => abrir_selector(mut d.app, ruta)
+        .SelCerrar => d.app.selector = .None
+        .SelAceptar => if d.app.selector is .Some(c) && !d.app.sel_ruta.is_empty() {
+            let r = d.app.sel_ruta.clone()
+            let nombre = trasvase.win.nombre(d.app.mu_de)
+            let f = if c == .MuA && !d.app.manual && !nombre.is_empty() { trasvase.win.unir(r, nombre) } else { r }
+            d.app.selector = .None
+            escribir(mut d.app, c, f)
+        }
+        .Escribir { c, s: x } => escribir(mut d.app, c, x)
+        .Girar => {
+            let x = d.app.de.clone()
+            d.app.de = d.app.a.clone()
+            d.app.a = x
+        }
+        .AFondo { si } => d.app.a_fondo = si
+        .Comparar => if !d.app.ocupado() {
+            let de = d.app.de.clone()
+            let a = d.app.a.clone()
+            let f = d.app.a_fondo
+            empezar(mut d, .Comparar { de: de.clone(), a: a.clone(), a_fondo: f }, de, a, 12_400, mb(32_460), true, f, .Comparar)
+        }
+        .Copiar => if !d.app.ocupado() {
+            let de = d.app.de.clone()
+            let a = d.app.a.clone()
+            let (b, n) = total(de)
+            empezar(mut d, .Copiar { de: de.clone(), a: a.clone(), reemplazar: false }, de, a, n, b, false, true, .Trasvases)
+        }
+        .Arreglar { reemplazar } => if !d.app.ocupado() {
+            let de = d.app.foto.de.clone()
+            let a = d.app.foto.a.clone()
+            d.app.pagina = .Trasvases
+            empezar(mut d, .Copiar { de: de.clone(), a: a.clone(), reemplazar }, de, a, 12_400, mb(32_460), false, true, .Trasvases)
+        }
+        .PrepararCopia { ruta } => {
+            d.app.pagina = .Trasvases
+            d.app.foto = trasvase.ventana.Foto {}
+            escribir(mut d.app, .De, ruta)
+            escribir(mut d.app, .A, proponer(ruta))
+        }
+        .PrepararMudanza { ruta } => {
+            d.app.pagina = .Mudanzas
+            d.app.nueva = true
+            d.app.manual = false
+            escribir(mut d.app, .MuDe, ruta)
+        }
+        .NuevaMudanza { manual } => {
+            d.app.nueva = true
+            d.app.manual = manual
+            d.app.mu_de = ""
+            d.app.mu_a = ""
+            d.app.impedimento = .None
+        }
+        .CerrarNueva => d.app.nueva = false
+        .Mudar => if !d.app.ocupado() {
+            let de = d.app.mu_de.clone()
+            let a = d.app.mu_a.clone()
+            let (b, n) = total(de)
+            let m = trasvase.mudanza.Mudanza { origen: de.clone(), destino: a.clone(), bytes: b, archivos: n, fecha: 1_798_700_000, devuelta: false }
+            poner_fila(mut d.app, m, .AMedias)
+            empezar(mut d, .Mudar { m }, de, a, n, b, false, true, .Mudanzas)
+        }
+        .Enlazar => {
+            let m = trasvase.mudanza.Mudanza { origen: d.app.mu_de.clone(), destino: d.app.mu_a.clone(), bytes: 0, archivos: 0, fecha: 0, devuelta: false }
+            poner_fila(mut d.app, m, .Liberada)
+            d.app.nueva = false
+            avisar(mut d, true, "Enlazada. ${m.origen} ya lleva a ${m.destino}.")
+        }
+        .Confirmar { origen } => d.app.confirmando = origen.clone()
+        .NoConfirmar => {
+            d.app.confirmando = ""
+            d.app.selector = .None
+        }
+        .Liberar { m, .. } => if !d.app.ocupado() { empezar(mut d, .Liberar { m: m.clone(), forzar: false }, m.origen, m.destino, m.archivos, m.bytes, true, false, .Mudanzas) }
+        .Devolver { m } => if !d.app.ocupado() { empezar(mut d, .Devolver { m: m.clone() }, m.destino, m.origen, m.archivos, m.bytes, false, true, .Mudanzas) }
+        .Seguir { m } => if !d.app.ocupado() { empezar(mut d, .Mudar { m: m.clone() }, m.origen, m.destino, m.archivos, m.bytes, false, true, .Mudanzas) }
+        .Olvidar { m } => {
+            let v: Vec<trasvase.taller.Fila> = []
+            for f in d.app.filas { if f.m.origen != m.origen { v.push(f.clone()) } }
+            d.app.filas = move v
+        }
+        .Pausar => d.app.foto.pausa = !d.app.foto.pausa
+        .Cancelar => {
+            d.marcha.fase = .Cancelado
+            d.app.foto.pausa = false
+            if d.app.moviendo is .Some(.Mudar { m }) { poner_fila(mut d.app, m, .AMedias) }
+            d.app.moviendo = .None
+            avisar(mut d, false, "Cancelado. El original está donde estaba y lo copiado sirve para seguir luego.")
+            d.app.foto.tomar(d.marcha, 0, false, 0)
+        }
+        .CerrarAviso => d.app.aviso = ""
+        .QuiereCerrar => ()
+    }
+    if (d.app.ocupado() || d.midiendo > 0) && !d.tictac {
+        d.tictac = true
+        cmds.after(std.time.millis(70), .Tic)
+    }
+    move cmds
+}

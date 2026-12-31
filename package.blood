@@ -1,0 +1,28 @@
+/// Trasvase: discos, espacio, copias comprobadas y mudanzas de carpetas sin romper rutas.
+Package {
+    name: "trasvase"
+    version: "1.0.0"
+    toolchain: "0.0.28"
+    src: "src"
+    entry: "trasvase.ventana.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.web", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+    ]
+    windows: Windows { icon: "recursos/trasvase.ico", product: "Trasvase", description: "Trasvase", company: "Pedro Gómez", copyright: "Pedro Gómez, 2026" }
+    ffi: Ffi {
+        symbols: [
+            "GetLastError", "CloseHandle", "GetLogicalDrives", "GetDriveTypeW", "GetVolumeInformationW",
+            "GetDiskFreeSpaceExW", "CreateFileW", "DeviceIoControl", "FindFirstFileExW", "FindNextFileW",
+            "FindClose", "CreateDirectoryW", "RemoveDirectoryW", "DeleteFileW", "MoveFileExW",
+            "SetFileAttributesW", "GetFileAttributesW", "CopyFileExW", "VirtualAlloc", "VirtualFree",
+            "ReadFile", "WriteFile", "SetFilePointerEx", "FlushFileBuffers", "GetFileSizeEx", "SetFileTime",
+            "RtlCompareMemory", "memcpy", "Sleep", "GetFileAttributesExW", "QueryPerformanceCounter",
+            "trasvase_avance", "open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "SystemParametersInfoW", "ShellExecuteW",
+        ]
+        windows: Link { libs: ["user32", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

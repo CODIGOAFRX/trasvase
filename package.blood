@@ -12,7 +12,7 @@ Package {
         Dep { name: "ui.web", source: .Blood, allow_ffi: true }
         Dep { name: "motion", source: .Blood }
     ]
-    windows: Windows { icon: "recursos/trasvase.ico", product: "Trasvase", description: "Trasvase", company: "Pedro Gómez", copyright: "Pedro Gómez, 2026" }
+    windows: Windows { icon: "recursos/trasvase.ico", product: "Trasvase", description: "Trasvase", company: "Pedro Gómez", copyright: "Pedro Gómez, 2027" }
     ffi: Ffi {
         symbols: [
             "GetLastError", "CloseHandle", "GetLogicalDrives", "GetDriveTypeW", "GetVolumeInformationW",
